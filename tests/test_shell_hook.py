@@ -80,8 +80,8 @@ def test_other_events_and_tools_get_no_directive(tmp_path):
 
 
 def test_payload_cwd_and_command_pass_through_verbatim(tmp_path):
-    # Quotes and a newline, but no compound tokens (the pre-gate forwards it).
-    nasty = "rg 'a\"b' \"c'd\"\nsecond line"
+    # Quotes survive verbatim (no compound tokens, so the pre-gate forwards).
+    nasty = "rg 'a\"b' \"c'd\""
     capture = str(tmp_path / "capture.jsonl")
     result = _run(_payload(nasty, cwd="/repo/.worktrees/t_9"),
                   {"MEMTRACE_RAIL_FAKE_REPLY": allow_reply()}, capture_path=capture)
@@ -90,3 +90,46 @@ def test_payload_cwd_and_command_pass_through_verbatim(tmp_path):
     sent = json.loads(call["stdin"])
     assert sent["cwd"] == "/repo/.worktrees/t_9"
     assert sent["tool_input"]["command"] == nasty
+
+
+def test_multiline_command_makes_no_backend_contact(tmp_path):
+    # Newlines make the command compound: the pre-gate skips it before any
+    # router call (the router would only see one line's verdict for the rest).
+    capture = str(tmp_path / "capture.jsonl")
+    result = _run(_payload("rg foo\nrm -rf build"),
+                  {"MEMTRACE_RAIL_FAKE_REPLY": deny_reply("x")}, capture_path=capture)
+    assert result.returncode == 0
+    assert result.stdout.strip() == ""
+    assert not Path(capture).exists() or Path(capture).read_text().strip() == ""
+
+
+def test_absolute_workdir_in_tool_input_overrides_payload_cwd(tmp_path):
+    capture = str(tmp_path / "capture.jsonl")
+    payload = json.dumps({
+        "hook_event_name": "pre_tool_call",
+        "tool_name": "terminal",
+        "tool_input": {"command": "rg foo", "workdir": "/explicit/wt"},
+        "session_id": "s1",
+        "cwd": "/process/cwd",
+    })
+    result = _run(payload, {"MEMTRACE_RAIL_FAKE_REPLY": allow_reply()}, capture_path=capture)
+    assert result.returncode == 0
+    sent = json.loads(json.loads(Path(capture).read_text().splitlines()[-1])["stdin"])
+    assert sent["cwd"] == "/explicit/wt"
+
+
+def test_relative_workdir_without_session_base_fails_open(tmp_path):
+    # A hook subprocess cannot reach the session cwd record; an unanchored
+    # relative workdir is ambiguous -> no forwarding, no backend contact.
+    capture = str(tmp_path / "capture.jsonl")
+    payload = json.dumps({
+        "hook_event_name": "pre_tool_call",
+        "tool_name": "terminal",
+        "tool_input": {"command": "rg foo", "workdir": "sub/dir"},
+        "session_id": "s1",
+        "cwd": "/process/cwd",
+    })
+    result = _run(payload, {"MEMTRACE_RAIL_FAKE_REPLY": deny_reply("x")}, capture_path=capture)
+    assert result.returncode == 0
+    assert result.stdout.strip() == ""
+    assert not Path(capture).exists() or Path(capture).read_text().strip() == ""

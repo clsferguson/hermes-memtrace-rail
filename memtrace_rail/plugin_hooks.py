@@ -2,11 +2,11 @@
 
 Registered via ``ctx.register_hook("pre_tool_call", ...)``. Hermes invokes the
 callback with keyword arguments (``tool_name``, ``args``, ``task_id``,
-``session_id``, ...); returning ``{"action": "block", "message": ...}`` stops
-the call and delivers the message as the tool result, ``None`` proceeds. Every
+``session_id``, ...); returning ``{"action": "block", "message": ...}`` stops the
+call and delivers the message as the tool result, ``None`` proceeds. Every
 failure path returns ``None`` (fail open) so a Rail outage never blocks tool
-execution -- Hermes fails closed only past the 30 s ``hook_callback_timeout``
-cap, which the bounded subprocess call stays well clear of.
+execution -- the host fails closed only past its ``hook_callback_timeout`` cap,
+which ``config.client_timeout_s()`` keeps the bounded subprocess call clear of.
 """
 
 from __future__ import annotations
@@ -20,27 +20,54 @@ from . import pregate, route_client, translate
 
 logger = logging.getLogger("memtrace_rail")
 
+#: Bound on exception text reaching debug logs (privacy: no unbounded payloads).
+_LOG_TEXT_LIMIT = 160
+
+
+def _brief(exc: BaseException) -> str:
+    text = str(exc) or type(exc).__name__
+    return text[:_LOG_TEXT_LIMIT]
+
+
+def _session_cwd(task_id: str) -> str:
+    """Recorded cwd of the terminal session (native persistent-shell state), "" if none."""
+    if not task_id:
+        return ""
+    try:
+        from tools.terminal_tool import tool_session_cwd
+
+        cwd = tool_session_cwd(task_id)
+        if cwd:
+            return str(cwd)
+    except Exception as exc:  # noqa: BLE001 -- guarded core import, fail open
+        logger.debug("memtrace rail: session cwd lookup unavailable (%s)", _brief(exc))
+    return ""
+
 
 def resolve_cwd(args: Any, task_id: str = "") -> str:
-    """Trusted cwd for scope resolution: explicit ``workdir`` arg, else the
-    terminal session's recorded cwd, else the process cwd. Never guessed.
+    """Trusted cwd for scope resolution, anchored like the native terminal tool.
 
-    The ``tools.terminal_tool`` import is guarded so the adapter degrades to
-    the process cwd on any core where that module is unavailable.
+    - explicit absolute ``workdir``: trusted as given (operator intent);
+    - explicit relative ``workdir``: anchored against the session's recorded cwd
+      (the persistent shell a relative path resolves in natively); with no
+      session record the base is ambiguous, so ``""`` (skip, fail open) -- never
+      guessed against the process cwd, which on remote/isolated backends can be
+      an unrelated machine directory;
+    - no ``workdir``: the session's recorded cwd, else the process cwd (the
+      local-backend default; non-local backends are a documented limitation).
     """
+    session_cwd = _session_cwd(task_id)
     if isinstance(args, dict):
         workdir = args.get("workdir")
         if isinstance(workdir, str) and workdir.strip():
-            return workdir.strip()
-    if task_id:
-        try:
-            from tools.terminal_tool import tool_session_cwd
-
-            cwd = tool_session_cwd(task_id)
-            if cwd:
-                return str(cwd)
-        except Exception as exc:  # noqa: BLE001 -- guarded core import, fail open
-            logger.debug("memtrace rail: session cwd lookup unavailable (%s)", exc)
+            workdir = workdir.strip()
+            if os.path.isabs(workdir):
+                return workdir
+            if session_cwd and os.path.isabs(session_cwd):
+                return os.path.normpath(os.path.join(session_cwd, workdir))
+            return ""
+    if session_cwd:
+        return session_cwd
     try:
         return os.getcwd()
     except OSError:
@@ -75,7 +102,7 @@ def make_pre_tool_call_handler() -> Callable[..., dict[str, Any] | None]:
                 logger.debug("memtrace rail block for terminal command")
             return directive
         except Exception as exc:  # noqa: BLE001 -- fail open on any adapter error
-            logger.debug("memtrace rail adapter error: %s", exc)
+            logger.debug("memtrace rail adapter error: %s", _brief(exc))
             return None
 
     return _pre_tool_call

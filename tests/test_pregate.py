@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from memtrace_rail.plugin_hooks import make_pre_tool_call_handler
 from memtrace_rail.pregate import should_forward
+from tests.conftest import deny_reply
 
 
 def test_plain_discovery_commands_forward():
@@ -54,3 +56,38 @@ def test_empty_or_non_string_commands_skip():
     assert not should_forward("terminal", "   ")
     assert not should_forward("terminal", None)
     assert not should_forward("terminal", 42)
+
+
+def test_compound_and_ambiguous_forms_never_reach_the_router(fake_router):
+    # Multiline, single-ampersand background, subshell parens and process substitution
+    # are compound/ambiguous: the pre-gate skips them with ZERO backend contact.
+    with fake_router(reply=deny_reply("x")) as router:
+        handler = make_pre_tool_call_handler()
+        for command in (
+            "rg foo\nrm -rf build",          # newline compound
+            "rg foo &",                       # single-ampersand background
+            "(rg foo)",                       # subshell parens
+            "rg foo <(bar)",                  # process substitution
+            "unknownop foo",                  # unrecognized operation
+            "sudo rg foo",                    # wrapper
+            "command rg foo",                 # wrapper
+            "bash -c 'rg foo'",               # wrapper with quoted payload
+            "find . -delete",                 # write-capable find flag
+            "find . -exec rm {} +",           # write-capable find flag
+        ):
+            assert handler(tool_name="terminal", args={"command": command}, task_id="") is None, command
+    assert router.calls() == []
+
+
+def test_path_qualified_discovery_normalizes_to_basename(fake_router):
+    with fake_router(reply=deny_reply("x")) as router:
+        handler = make_pre_tool_call_handler()
+        assert handler(tool_name="terminal", args={"command": "/usr/bin/rg foo"}, task_id="") is not None
+    assert len(router.calls()) == 1
+
+
+def test_read_only_find_still_forwards(fake_router):
+    with fake_router(reply=deny_reply("x")) as router:
+        handler = make_pre_tool_call_handler()
+        assert handler(tool_name="terminal", args={"command": "find . -name x -print"}, task_id="") is not None
+    assert len(router.calls()) == 1

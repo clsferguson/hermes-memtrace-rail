@@ -89,3 +89,85 @@ def test_handler_never_emits_approve(fake_router):
     with fake_router(reply=deny_reply("x")):
         directive = handler(tool_name="terminal", args={"command": "rg foo"}, task_id="")
     assert directive is None or directive.get("action") == "block"
+
+
+def test_relative_workdir_is_anchored_to_the_session_cwd(monkeypatch, fake_router):
+    # Native terminal semantics: a relative workdir runs inside the session's
+    # persistent shell, so it anchors against the recorded session cwd -- never
+    # against the adapter process cwd (which may be an unrelated machine/dir).
+    import sys
+    import types
+
+    fake = types.ModuleType("tools.terminal_tool")
+    fake.tool_session_cwd = lambda task_id: "/session/cwd"
+    tools_pkg = types.ModuleType("tools")
+    tools_pkg.terminal_tool = fake
+    monkeypatch.setitem(sys.modules, "tools", tools_pkg)
+    monkeypatch.setitem(sys.modules, "tools.terminal_tool", fake)
+    handler = make_pre_tool_call_handler()
+    with fake_router(reply=deny_reply("x")) as router:
+        handler(tool_name="terminal",
+                args={"command": "rg foo", "workdir": "sub/dir"}, task_id="t1")
+    payload = json.loads(router.calls()[0]["stdin"])
+    assert payload["cwd"] == "/session/cwd/sub/dir"
+
+
+def test_relative_workdir_without_session_base_fails_open(monkeypatch, fake_router):
+    # No session cwd record: the relative workdir has no trusted base -> skip
+    # forwarding entirely (no backend contact), rather than guessing a repo.
+    import sys
+    import types
+
+    fake = types.ModuleType("tools.terminal_tool")
+    fake.tool_session_cwd = lambda task_id: None
+    tools_pkg = types.ModuleType("tools")
+    tools_pkg.terminal_tool = fake
+    monkeypatch.setitem(sys.modules, "tools", tools_pkg)
+    monkeypatch.setitem(sys.modules, "tools.terminal_tool", fake)
+    handler = make_pre_tool_call_handler()
+    with fake_router(reply=deny_reply("x")) as router:
+        assert handler(tool_name="terminal",
+                       args={"command": "rg foo", "workdir": "sub"}, task_id="t1") is None
+    assert router.calls() == []
+
+
+def test_session_cwd_preferred_over_process_cwd(monkeypatch, fake_router):
+    import sys
+    import types
+
+    fake = types.ModuleType("tools.terminal_tool")
+    fake.tool_session_cwd = lambda task_id: "/recorded/cwd"
+    tools_pkg = types.ModuleType("tools")
+    tools_pkg.terminal_tool = fake
+    monkeypatch.setitem(sys.modules, "tools", tools_pkg)
+    monkeypatch.setitem(sys.modules, "tools.terminal_tool", fake)
+    monkeypatch.setattr("os.getcwd", lambda: "/process/cwd")
+    handler = make_pre_tool_call_handler()
+    with fake_router(reply=deny_reply("x")) as router:
+        handler(tool_name="terminal", args={"command": "rg foo"}, task_id="t1")
+    payload = json.loads(router.calls()[0]["stdin"])
+    assert payload["cwd"] == "/recorded/cwd"
+
+
+def test_slow_router_fails_open_inside_the_callback_window(fake_router, monkeypatch):
+    # A router slower than the client timeout must fail open (None) rather than
+    # let the host abandon the callback at its fail-closed cap.
+    monkeypatch.setenv("MEMTRACE_RAIL_HOOK_TIMEOUT_S", "0.05")
+    handler = make_pre_tool_call_handler()
+    with fake_router(reply=deny_reply("late"), sleep="0.4"):
+        assert handler(tool_name="terminal", args={"command": "rg foo"}, task_id="") is None
+
+
+def test_privacy_logs_carry_no_source_bodies(fake_router, caplog):
+    # The block directive carries the router result to the MODEL; debug logs must
+    # not repeat source bodies or credentials on exceptional output paths.
+    import logging
+
+    handler = make_pre_tool_call_handler()
+    with (fake_router(reply=deny_reply("SECRET_SOURCE_MARKER file.py:1-2")),
+          caplog.at_level(logging.DEBUG, logger="memtrace_rail")):
+        directive = handler(tool_name="terminal", args={"command": "rg foo"}, task_id="")
+    assert directive is not None
+    logged = caplog.text
+    assert "SECRET_SOURCE_MARKER" not in logged
+    assert "rg foo" not in logged

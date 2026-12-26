@@ -20,12 +20,29 @@ def test_deny_maps_to_block_carrying_reason():
     assert "do not retry" in message.lower() or "instead of retrying" in message.lower()
 
 
-def test_deny_without_reason_still_blocks_with_prefix_and_guidance():
-    directive = translate.directive_from_decision({"permissionDecision": "deny"})
-    assert directive is not None
-    assert directive["action"] == "block"
-    assert directive["message"].startswith("Memtrace Rail:")
-    assert translate.GUIDANCE in directive["message"]
+def test_deny_without_usable_reason_fails_open():
+    # The documented enforced shape is deny WITH a result (permissionDecisionReason
+    # carrying the find_symbol/get_source_window text). A deny missing its reason has
+    # no substitution to deliver: blocking would tell the model to "use the symbol
+    # context above" when none is present (phantom success), so fail open instead --
+    # the raw command runs and produces real output.
+    for decision in (
+        {"permissionDecision": "deny"},                       # missing reason
+        {"permissionDecision": "deny", "permissionDecisionReason": ""},
+        {"permissionDecision": "deny", "permissionDecisionReason": "   \n  "},
+        {"permissionDecision": "deny", "permissionDecisionReason": 42},
+        {"permissionDecision": "deny", "permissionDecisionReason": ["file.py:1-2"]},
+    ):
+        assert translate.directive_from_decision(decision) is None
+
+
+def test_deny_with_blank_or_nonstring_reason_does_not_strand_the_agent():
+    # Fail-open means NO directive at all: Hermes proceeds with the raw call rather
+    # than delivering a block whose promised context is absent.
+    directive = translate.directive_from_decision(
+        {"permissionDecision": "deny", "permissionDecisionReason": "  "}
+    )
+    assert directive is None
 
 
 def test_allow_and_absent_decision_map_to_no_directive():

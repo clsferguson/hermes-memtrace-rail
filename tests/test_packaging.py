@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
+import shutil
+import sys
 from pathlib import Path
 
 import yaml
@@ -17,6 +20,50 @@ def test_plugin_manifest_declares_the_rail_hook():
     assert "pre_tool_call" in manifest["provides_hooks"]
     # No tools, no second daemon, no reindex claims in the manifest surface.
     assert "provides_tools" not in manifest
+
+
+def test_root_entrypoint_exports_register():
+    # Hermes directory plugins load <plugin-dir>/__init__.py as hermes_plugins.<slug>
+    # and call its register(ctx); the repo root must ship that entry point next to
+    # plugin.yaml (install path A copies plugin.yaml + __init__.py + memtrace_rail/).
+    init = REPO_ROOT / "__init__.py"
+    assert init.is_file()
+    spec = importlib.util.spec_from_file_location("rail_root_probe", init)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert callable(getattr(module, "register", None))
+
+
+def test_installed_layout_loads_through_the_real_loader(tmp_path):
+    # Build the exact README path-A layout in a temp dir and load its root
+    # __init__.py the way hermes_cli.plugins_loader.load_package does: a parent
+    # namespace module, spec_from_file_location with
+    # submodule_search_locations=[plugin_dir], registered in sys.modules, exec.
+    import types
+
+    plugin_dir = tmp_path / "memtrace-rail"
+    plugin_dir.mkdir()
+    shutil.copy(REPO_ROOT / "plugin.yaml", plugin_dir / "plugin.yaml")
+    shutil.copy(REPO_ROOT / "__init__.py", plugin_dir / "__init__.py")
+    shutil.copytree(REPO_ROOT / "memtrace_rail", plugin_dir / "memtrace_rail")
+    init_file = plugin_dir / "__init__.py"
+    assert init_file.is_file()  # load_package raises FileNotFoundError otherwise
+    parent = types.ModuleType("rail_probe")
+    parent.__path__ = []
+    parent.__package__ = "rail_probe"
+    sys.modules["rail_probe"] = parent
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "rail_probe.layout", init_file, submodule_search_locations=[str(plugin_dir)],
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["rail_probe.layout"] = module
+        spec.loader.exec_module(module)
+        assert callable(module.register)
+    finally:
+        for name in list(sys.modules):
+            if name == "rail_probe" or name.startswith("rail_probe."):
+                sys.modules.pop(name, None)
 
 
 def test_license_and_readme_present():

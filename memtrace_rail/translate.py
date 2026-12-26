@@ -42,15 +42,21 @@ def build_route_payload(*, command: str, cwd: str, session_id: str = "") -> dict
 
 
 def directive_from_decision(decision: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """Translate one router decision into a Hermes directive, or ``None`` to allow."""
+    """Translate one router decision into a Hermes directive, or ``None`` to allow.
+
+    The documented enforced shape is a deny WITH a result: ``permissionDecisionReason``
+    carries the find_symbol/get_source_window text the block delivers. A deny whose
+    reason is missing, blank or non-string has no substitution to deliver -- blocking
+    would tell the model to "use the symbol context above" when none is present --
+    so it fails open (no directive; the raw command runs and produces real output)
+    instead of fabricating success or stranding the agent.
+    """
     if not isinstance(decision, Mapping):
         return None
     if decision.get("permissionDecision") != "deny":
         return None
     reason = decision.get("permissionDecisionReason")
-    reason = reason.strip() if isinstance(reason, str) else ""
-    message = BLOCK_PREFIX
-    if reason:
-        message += " " + reason
-    message += "\n\n" + GUIDANCE
+    if not isinstance(reason, str) or not reason.strip():
+        return None
+    message = BLOCK_PREFIX + " " + reason.strip() + "\n\n" + GUIDANCE
     return {"action": "block", "message": message}

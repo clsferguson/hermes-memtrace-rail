@@ -22,11 +22,16 @@ Memtrace's documented fail-open semantics intend.
 - **Not auto-discovered.** `memtrace rail enable` reports Hermes as skipped
   ("pre_tool_call adapter not wired yet"); this adapter registers the hook
   itself, and only when you install it.
-- **Not a policy engine.** The pre-gate decides only *what to forward*
-  (single, non-compound, non-side-effect terminal commands). Enforcement
-  classification — indexed root, generated/vendor, mode floors, escape hatches
-  — stays inside Memtrace's router. The adapter adds no mode, no retries, and
-  no state of its own.
+- **Not a policy engine.** The pre-gate decides only *what to forward*: a
+  single, non-compound terminal command whose first real token is a known
+  discovery binary (`rg`/`grep`/`find` and close relatives, path-qualified
+  forms normalized to their basename). Compound (pipes, `&&`, redirects,
+  newlines, background `&`, subshell parens), unknown, wrapper-invoked
+  (`sudo`, `env`, `bash -c`, ...) and write-capable forms (`find -delete`,
+  `-exec`) are skipped before any backend contact. Enforcement classification
+  — indexed root, generated/vendor, mode floors, escape hatches — stays inside
+  Memtrace's router. The adapter adds no mode, no retries, and no state of its
+  own.
 - **Not full read coverage.** Direct reads are *not* fully intercepted:
   `cat /etc/os-release`-style reads are allowed through (live evidence).
   Explicit bounded reads stay native: `read_file` with `offset`/`limit`, and
@@ -36,8 +41,11 @@ Memtrace's documented fail-open semantics intend.
 
 ### Path A — Hermes plugin (recommended)
 
-1. Copy `plugin.yaml` and the `memtrace_rail/` package into
-   `~/.hermes/plugins/memtrace-rail/`.
+1. Copy `plugin.yaml`, `__init__.py` and the `memtrace_rail/` package into
+   `~/.hermes/plugins/memtrace-rail/`. A Hermes directory plugin must ship a
+   root `__init__.py` exporting `register(ctx)` beside its `plugin.yaml`; the
+   root entry point re-exports the package's register so both install paths
+   share one implementation.
 2. Enable plugins in your Hermes config (`plugins.enabled`).
 3. Restart/reload Hermes per your usual plugin workflow.
 
@@ -71,7 +79,7 @@ else changes; `memtrace rail` state is untouched.
 | Variable | Effect |
 |---|---|
 | `MEMTRACE_RAIL_BIN` | memtrace CLI path (default: `memtrace` on PATH) |
-| `MEMTRACE_RAIL_HOOK_TIMEOUT_S` | router subprocess timeout (default 5 s, clamped 0.1–30 s) |
+| `MEMTRACE_RAIL_HOOK_TIMEOUT_S` | router subprocess timeout (default 5 s, clamped 0.1–30 s, then kept below the host hook budget — see Failure semantics) |
 | `MEMTRACE_RAIL_REPO_ID` | explicit `--repo-id` override (unset: Memtrace resolves cwd→repo) |
 
 Rail's own variables are inherited unchanged by the router subprocess, so
@@ -84,8 +92,12 @@ points at a specific daemon.
 
 ## Compatibility (verified)
 
-- Hermes Agent v1.1.0 (local `064c0c9df2`) — `pre_tool_call` plugin hook and
-  shell-hook wire contract as documented in the installed docs mirror.
+- Hermes Agent core (installed canary `1cf21b4e6371`, v1.1.1+80) — the
+  `pre_tool_call` plugin-hook contract (directory-plugin `__init__.py` +
+  `register(ctx)`, hook kwargs, block/approve precedence, fail-closed-at-cap
+  timeout) and the shell-hook stdin/stdout wire contract, re-verified against
+  the installed core; the real-loader smoke test exercises discovery, load,
+  registration and dispatch end to end.
 - Memtrace 1.2.24 — `route --hook --host generic --json -` live-tested against
   the shared-workspace owner: exact-symbol deny with `find_symbol` result,
   miss/escape/`cat` allow shapes, daemon-down `additionalContext` shape.
@@ -96,14 +108,29 @@ points at a specific daemon.
 
 - Missing binary, spawn error, timeout, non-zero exit, unparseable stdout →
   no directive, tool runs raw (fail open), warning logged at debug level.
+- A Rail `deny` blocks only when it carries a usable result
+  (`permissionDecisionReason` with the find_symbol/get_source_window text —
+  the documented enforced shape). A deny with a missing, blank or non-string
+  reason has no substitution to deliver, so it also fails open rather than
+  blocking with a phantom "use the symbol context" message.
 - Block messages are prefixed `Memtrace Rail:` and carry the instruction to
   use the provided symbol context instead of retrying the raw command; Hermes
   elides block messages at 100,000 chars (ample for source windows) and counts
   identical-denied retries natively (steer at 2, hard-stop at 5 with
   `hard_stop_enabled`), so workaround loops stay bounded without adapter state.
-- The plugin path stays well below Hermes' 30 s `hook_callback_timeout` cap
-  (subprocess bound 5 s), so the fail-closed-at-cap path is not reached in
-  practice.
+- **Timeout headroom (plugin path).** Hermes' `pre_tool_call` callbacks fail
+  CLOSED at `plugins.hook_callback_timeout` (default 30 s; configurable). The
+  adapter reads that budget when the Hermes core is importable (else assumes
+  the 30 s default) and keeps the router subprocess strictly below it with a
+  2 s headroom for spawn/JSON/cleanup overhead, so a slow router fails open
+  inside the callback window. This is not an unconditional guarantee: a host
+  budget smaller than headroom plus the 0.1 s floor can still reach the
+  fail-closed-at-cap path — a documented boundary, not something the adapter
+  can absorb.
+- **Timeout boundary (shell-hook path).** Hermes' per-hook `timeout` config
+  bounds the script; keep it above `MEMTRACE_RAIL_HOOK_TIMEOUT_S` (the example
+  above uses 10 s against a 5 s default). With `fail_closed: false`, a hook
+  timeout fails open; a fail-closed hook entry would block instead.
 
 ## Limitations
 
@@ -114,26 +141,43 @@ points at a specific daemon.
   Memtrace's owned-surface gate, but overlay context is unavailable until the
   graph refreshes — a worktree-cwd verdict is authoritative only when Memtrace
   classifies it; the adapter never forces a reindex.
+- cwd anchoring: an explicit absolute `workdir` is trusted as given; a
+  relative `workdir` is anchored against the terminal session's recorded cwd
+  (the persistent shell it resolves in natively) — with no session record the
+  base is ambiguous and the command is not forwarded at all. With no `workdir`,
+  the session's recorded cwd is used, else the adapter process cwd: on
+  remote/container backends that is a host-side approximation, and Memtrace's
+  owned-surface gate decides whether it matches anything. Pin
+  `MEMTRACE_RAIL_REPO_ID` when cwd→repo resolution is ambiguous. The
+  shell-hook payload's `cwd` is likewise the firing process's cwd.
 - The Memtrace MCP `get_source_window` tool was parked (unregistered) during
   design verification; MCP-side live verification is a limitation, not a
   blocker for this adapter.
 - No telemetry is written by default; if enabled later, adapter logs carry no
-  source bodies and no credentials.
+  source bodies and no credentials (exception text is truncated to 160 chars;
+  the router result travels only in the block directive delivered to the
+  model, never in logs).
 
 ## Tests
 
 ```bash
-pip install pytest ruff pyyaml
+pip install pytest ruff pyyaml ruamel.yaml
 ruff check .
 pytest -q
 ```
 
 The suite runs entirely against a fake router (`tests/fake_memtrace.py`,
 selected via `MEMTRACE_RAIL_BIN`) — no daemon required. Coverage maps to the
-design's 13-row matrix: exact deny-with-result block, allow/no-hit, outage,
-non-repo read, worktree-cwd scoping, compound/side-effect skip, escape-hatch
-and retry bounds, malformed replies, timeout, injection safety, opt-out, and
-privacy (no source bodies in captured payloads beyond the command itself).
+design's 13-row matrix: exact deny-with-result block, deny-without-result fail
+open, allow/no-hit, outage, non-repo read, worktree-cwd scoping,
+compound/side-effect/unknown/wrapper/write-capable skip, escape-hatch and
+retry bounds, malformed replies, timeout headroom below the host callback cap,
+injection safety, opt-out, and privacy (no source bodies in logged payloads
+beyond the command itself). `tests/test_real_loader.py` additionally loads the
+exact README path-A layout through the real Hermes plugin machinery
+(discovery → `register(ctx)` → dispatched `pre_tool_call`) in an isolated
+`HERMES_HOME`; it skips when no Hermes core is importable, while the
+structural layout checks in `tests/test_packaging.py` run everywhere.
 
 ## License
 

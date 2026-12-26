@@ -51,7 +51,7 @@ def call_route(payload: Mapping[str, Any], *, timeout_s: float | None = None) ->
     """Send one PreToolUse payload to the router; never raises, always fail-open."""
     argv = build_argv(repo_id=config.repo_id_override())
     if timeout_s is None:
-        timeout_s = config.hook_timeout_s()
+        timeout_s = config.client_timeout_s()
     try:
         proc = subprocess.run(
             argv,

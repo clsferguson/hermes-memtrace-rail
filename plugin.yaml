@@ -19,6 +19,6 @@ optional_env:
   - name: MEMTRACE_RAIL_BIN
     description: "Path to the memtrace CLI (default: memtrace found on PATH)."
   - name: MEMTRACE_RAIL_HOOK_TIMEOUT_S
-    description: "Subprocess timeout for the router call in seconds (default 5, clamped 0.1-30)."
+    description: "Subprocess timeout for the router call in seconds (default 5, clamped 0.1-30, then kept below the host hook_callback_timeout budget)."
   - name: MEMTRACE_RAIL_REPO_ID
     description: "Explicit --repo-id override for cwd-to-repo resolution (unset: Memtrace resolves it)."
