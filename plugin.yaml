@@ -1,0 +1,24 @@
+name: memtrace-rail
+label: Memtrace Rail
+kind: standalone
+version: 0.1.0
+author: clsferguson
+homepage: https://github.com/clsferguson/hermes-memtrace-rail
+description: >
+  Opt-in Memtrace Rail adapter for Hermes Agent. Forwards terminal discovery
+  commands (rg/grep/find and similar) to the documented
+  `memtrace route --hook --host generic` router and blocks the raw command with
+  Memtrace's find_symbol/get_source_window result when Rail suppresses it
+  (mode=rail/strict). Fails open on miss, outage, timeout and malformed output;
+  preserves Rail user mode and escape semantics verbatim. Memtrace (proprietary)
+  is an independent external dependency called through its public CLI; this
+  plugin bundles no Memtrace code and has no official affiliation.
+provides_hooks:
+  - pre_tool_call
+optional_env:
+  - name: MEMTRACE_RAIL_BIN
+    description: "Path to the memtrace CLI (default: memtrace found on PATH)."
+  - name: MEMTRACE_RAIL_HOOK_TIMEOUT_S
+    description: "Subprocess timeout for the router call in seconds (default 5, clamped 0.1-30)."
+  - name: MEMTRACE_RAIL_REPO_ID
+    description: "Explicit --repo-id override for cwd-to-repo resolution (unset: Memtrace resolves it)."

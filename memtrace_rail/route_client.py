@@ -1,0 +1,81 @@
+"""Argv-only client for the documented ``memtrace route --hook --host generic`` router.
+
+Invocation rules (injection safety): the memtrace binary is resolved from
+``MEMTRACE_RAIL_BIN`` or PATH and called as an argv list -- never ``shell=True``,
+never with the payload interpolated into a command string. The Hermes payload
+travels as JSON on stdin only. The subprocess inherits the firing agent's
+environment unchanged (Rail mode/escape env passthrough). Every failure mode --
+missing binary, spawn error, timeout, non-zero exit, unparseable stdout --
+returns a fail-open :class:`RouteOutcome` so the tool call proceeds raw.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from . import config
+
+
+@dataclass(frozen=True)
+class RouteOutcome:
+    """Result of one router call.
+
+    ``decision`` is the raw ``hookSpecificOutput`` mapping when the router
+    replied successfully (it may legitimately carry no ``permissionDecision``,
+    which translation treats as allow). ``error`` is set only on a transport
+    failure (missing binary, timeout, bad exit, malformed stdout), which the
+    caller must treat as fail-open and log, not as a Rail verdict.
+    """
+
+    decision: Mapping[str, Any] | None
+    error: str | None = None
+
+    @property
+    def fail_open(self) -> bool:
+        return self.error is not None
+
+
+def build_argv(*, repo_id: str | None = None) -> list[str]:
+    """The documented one-shot router invocation, argv-only."""
+    argv = [config.router_bin(), "route", "--hook", "--host", "generic", "--json", "-"]
+    if repo_id:
+        argv += ["--repo-id", repo_id]
+    return argv
+
+
+def call_route(payload: Mapping[str, Any], *, timeout_s: float | None = None) -> RouteOutcome:
+    """Send one PreToolUse payload to the router; never raises, always fail-open."""
+    argv = build_argv(repo_id=config.repo_id_override())
+    if timeout_s is None:
+        timeout_s = config.hook_timeout_s()
+    try:
+        proc = subprocess.run(
+            argv,
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except FileNotFoundError:
+        return RouteOutcome(None, "memtrace router binary not found; failing open")
+    except subprocess.TimeoutExpired:
+        return RouteOutcome(None, f"memtrace router timed out after {timeout_s:g}s; failing open")
+    except OSError as exc:
+        return RouteOutcome(None, f"memtrace router spawn failed ({exc}); failing open")
+    if proc.returncode != 0:
+        return RouteOutcome(None, f"memtrace router exited {proc.returncode}; failing open")
+    try:
+        data = json.loads(proc.stdout)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return RouteOutcome(None, "memtrace router stdout was not JSON; failing open")
+    if not isinstance(data, dict):
+        return RouteOutcome(None, "memtrace router stdout was not a JSON object; failing open")
+    hook = data.get("hookSpecificOutput")
+    if not isinstance(hook, dict):
+        return RouteOutcome(None, "memtrace reply had no hookSpecificOutput object; failing open")
+    return RouteOutcome(hook)
