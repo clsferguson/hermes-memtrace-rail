@@ -12,6 +12,7 @@ returns a fail-open :class:`RouteOutcome` so the tool call proceeds raw.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -48,10 +49,23 @@ def build_argv(*, repo_id: str | None = None) -> list[str]:
 
 
 def call_route(payload: Mapping[str, Any], *, timeout_s: float | None = None) -> RouteOutcome:
-    """Send one PreToolUse payload to the router; never raises, always fail-open."""
+    """Send one PreToolUse payload to the router; never raises, always fail-open.
+
+    The router subprocess runs in the payload's trusted attempt ``cwd`` when
+    present: Memtrace discovers its data store by walking up from the router
+    process cwd, so anchoring there makes store/repo resolution follow where
+    the command actually executes instead of the firing worker's cwd (which can
+    sit under an unrelated or stale ``.memdb`` and miss every indexed repo).
+    An absent/blank/non-directory trusted cwd inherits the process cwd, as
+    before (a command that cannot run in its workdir cannot anchor the router
+    there either).
+    """
     argv = build_argv(repo_id=config.repo_id_override())
     if timeout_s is None:
         timeout_s = config.client_timeout_s()
+    route_cwd = payload.get("cwd") if isinstance(payload, Mapping) else None
+    if not (isinstance(route_cwd, str) and route_cwd.strip() and os.path.isdir(route_cwd)):
+        route_cwd = None
     try:
         proc = subprocess.run(
             argv,
@@ -60,6 +74,7 @@ def call_route(payload: Mapping[str, Any], *, timeout_s: float | None = None) ->
             text=True,
             timeout=timeout_s,
             check=False,
+            cwd=route_cwd,
         )
     except FileNotFoundError:
         return RouteOutcome(None, "memtrace router binary not found; failing open")

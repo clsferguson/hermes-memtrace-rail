@@ -32,6 +32,7 @@ def main() -> int:
         record = {
             "argv": argv,
             "stdin": stdin_data,
+            "cwd": os.getcwd(),
             "env": {k: os.environ[k] for k in _PASSTHROUGH_ENV_KEYS if k in os.environ},
         }
         with open(capture, "a", encoding="utf-8") as fh:
