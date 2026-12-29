@@ -179,6 +179,79 @@ exact README path-A layout through the real Hermes plugin machinery
 `HERMES_HOME`; it skips when no Hermes core is importable, while the
 structural layout checks in `tests/test_packaging.py` run everywhere.
 
+## Release and versioning (CalVer)
+
+- Scheme: `YYYY.MM.NN` — release year, zero-padded month, and a per-month
+  serial starting at `00` that increments (`01`, …). First release: `2026.12.00`.
+- Single source of truth: `plugin.yaml`'s `version`. The newest
+  `## [version]` entry in `CHANGELOG.md` must equal it.
+  `tests/test_versioning.py` (run by CI on push to `main`) enforces the CalVer
+  shape, that synchronization, and monotonic ordering under PEP 440 — the same
+  comparator the installed Hermes runtime applies to plugin update checks.
+- Normalization note: PEP 440 renders `2026.12.00` as `2026.12.0` and treats it
+  as equal to `2026.12`; ordering is unaffected (`2026.12.01` > `2026.12.00`).
+  Hermes reads the manifest version verbatim for display, so the release tag and
+  changelog keep the requested `2026.12.00` spelling — no normalization is
+  required anywhere.
+- Tags: immutable `v<version>` (for example `v2026.12.00`), created only after
+  review passes, never moved or reused.
+
+### Native Hermes update semantics (verified against the installed runtime)
+
+`hermes plugins install <git-url>` clones the repository's default branch HEAD
+and records `{pinned: false, revision: <40-char sha>, source: <url>}` in
+`plugins/.install-metadata.json`. `hermes plugins check-updates` compares that
+recorded revision against the remote HEAD (`git ls-remote`): **tags do not drive
+the update check** — a tag on an older commit reads as up to date while the
+branch has moved. `hermes plugins update <name>` fast-forwards the tracked
+clone. `--ref` accepts only a full 40-character commit SHA (a tag name is
+rejected), sets `pinned: true`, and makes `update` refuse until the plugin is
+reinstalled with `--force --ref <sha>`.
+
+Consequence: a release is published by merging reviewed code to `main`, and the
+tag marks that point. An HTTPS `update_url` feed would add hosted-feed
+infrastructure plus a `trust-update-url` confirmation without changing that
+cadence, so none is declared here; native tracked `main` stays the update path.
+
+### Release checklist
+
+1. Land the reviewed candidate on `main` (Quinn primary review, then Vera second
+   pass; no tag before both pass).
+2. Bump `plugin.yaml` `version` to the next `YYYY.MM.NN` and add the matching
+   `CHANGELOG.md` entry.
+3. `ruff check .` and `pytest -q` green.
+4. `git tag -a v<version>` at the released commit; push the branch and the tag.
+5. Confirm `hermes plugins check-updates` reports the install up to date.
+6. Rollback: `git revert <release commit>` on `main` (immutable tags mean a
+   reverted release ships again as the next serial), or pin an existing install
+   back with `hermes plugins install <url> --force --ref <40-char sha>`.
+
+### Development prerelease channel (dev)
+
+An optional dev channel publishes *selected* candidate integrations as GitHub
+prereleases without touching stable `main` semantics — full contract in
+`docs/release-channels.md`:
+
+- The long-lived `dev` branch is cut from the verified stable baseline; only
+  selected candidates merge into it (ordinary task work stays on its owned
+  feature branch and is never auto-merged to `dev`).
+- Dev releases are tagged `vYYYY.MM.NN-dev.N` (padded human-facing form) and
+  stamp `plugin.yaml` with the normalized PEP 440 version (`v2026.12.00-dev.1`
+  → `2026.12.0.dev1`). `tests/test_versioning.py` guards both channels; stable
+  `main` metadata stays `0.1.0` until a separately approved CalVer stable
+  promotion.
+- `.github/workflows/dev-release.yml` (push to `dev`, or a manual dispatch that
+  must name `dev` exactly) gates classify → test → build-smoke → promote: the
+  tag is derived from and collision-checked against the committed manifest, the
+  full suite runs, and a deterministic source tarball (sha256 digest, real
+  loader-pattern smoke) ships as a prerelease asset. A dev tag is never
+  reclassified as stable; `main`'s CI workflow is unchanged.
+- Native updates: an unpinned install tracks `main` HEAD only — tags never drive
+  update checks — so a dev prerelease can never be selected accidentally; a dev
+  checkout requires an explicit `--ref <40-char sha>` pin.
+- Tooling: `python3 scripts/release_version.py resolve|stamp|plan|validate|normalize`
+  (offline, stdlib only; tested by `tests/test_release_version.py`).
+
 ## License
 
 MIT (original adapter code). See `LICENSE` — Memtrace is an independent

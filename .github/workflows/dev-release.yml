@@ -1,0 +1,261 @@
+name: Dev release
+
+# Publish the dev-channel prerelease when the long-lived ``dev`` branch is
+# pushed, or manually dispatched against dev. Gate order, all GitHub-hosted:
+#
+#   classify      derive + validate the CalVer dev tag (vYYYY.MM.NN-dev.N) from
+#                 the committed plugin.yaml version; changelog synchronization
+#                 check; collision/idempotency check against origin tags (a tag
+#                 already at this exact SHA => skip)
+#   test          ruff + the full pytest suite (versioning guards and the
+#                 release-tool tests run inside it)
+#   build-smoke   deterministic source tarball (git archive | gzip -n) + sha256
+#                 digest; extracted-layout smoke through the real Hermes plugin
+#                 loader pattern (root __init__.py register(), manifest version,
+#                 path-B hook compiles)
+#   promote       rebuild and re-verify the exact tested digest, create the
+#                 idempotent git tag and the GitHub prerelease carrying the
+#                 tarball asset, the digest and version metadata
+#
+# Nothing is published until every gate passes. The dev channel never touches
+# ``main``, the stable CI workflow, production, or any ``latest``-style public
+# tag: its only public surfaces are the ``vYYYY.MM.NN-dev.N`` tag and the
+# prerelease. GITHUB_TOKEN is the only credential; no other secrets are used.
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Exact branch ref to release (must be dev)
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: dev-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  classify:
+    name: Classify dev release (CalVer)
+    # Owned-fork + exact-ref guard: only the canonical fork's dev branch
+    # publishes the dev channel, and a manual dispatch must name dev exactly.
+    if: >-
+      github.repository == 'clsferguson/hermes-memtrace-rail' &&
+      github.ref == 'refs/heads/dev' &&
+      (github.event_name != 'workflow_dispatch' ||
+       inputs.ref == '' || inputs.ref == 'dev')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.classify.outputs.tag }}
+      version: ${{ steps.classify.outputs.version }}
+      normalized: ${{ steps.classify.outputs.normalized }}
+      candidate-tag: ${{ steps.classify.outputs.candidate_tag }}
+      skip: ${{ steps.classify.outputs.skip }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Derive, validate and collision-check the dev tag
+        id: classify
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${REPO}/git/matching-refs/tags/" --paginate --jq '.[].ref' \
+            | sed 's|^refs/tags/||' > /tmp/existing_tags || true
+          OUT="$(python3 scripts/release_version.py plan --tags-file /tmp/existing_tags)"
+          echo "${OUT}" >> "${GITHUB_OUTPUT}"
+          TAG="$(printf '%s\n' "${OUT}" | sed -n 's/^tag=//p')"
+          if [ "$(printf '%s\n' "${OUT}" | sed -n 's/^tag_exists=//p')" = "true" ]; then
+            TAG_SHA="$(gh api "repos/${REPO}/git/ref/tags/${TAG}" --jq .object.sha)"
+            if [ "${TAG_SHA}" = "${COMMIT_SHA}" ]; then
+              echo "skip=true" >> "${GITHUB_OUTPUT}"
+              echo "Idempotent: ${TAG} already exists at ${COMMIT_SHA}; nothing to publish."
+            else
+              echo "::error title=Dev tag collision::${TAG} exists at ${TAG_SHA}, not ${COMMIT_SHA} — advance the dev version (scripts/release_version.py resolve, then stamp) before merging to dev"
+              exit 2
+            fi
+          else
+            echo "skip=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+  test:
+    name: Lint + test suite (dev gate)
+    needs: classify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Install test tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest ruff pyyaml packaging
+      - name: Lint
+        run: ruff check .
+      - name: Test
+        run: pytest -q
+
+  build-smoke:
+    name: Source artifact + layout smoke
+    needs: [classify, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.tarball.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Install smoke dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyyaml packaging
+      # Deterministic artifact: git archive carries commit-tree content only
+      # (no untracked files), and gzip -n removes timestamp nondeterminism, so
+      # promote can rebuild the exact bytes and verify the digest.
+      - name: Build source tarball and record its sha256 digest
+        id: tarball
+        run: |
+          set -euo pipefail
+          git archive --format=tar HEAD | gzip -n > rail-dev-source.tar.gz
+          DIGEST="$(sha256sum rail-dev-source.tar.gz | awk '{print $1}')"
+          echo "digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
+          echo "${DIGEST}  rail-dev-source.tar.gz"
+      - name: Smoke the extracted plugin layout (real loader pattern)
+        env:
+          EXPECTED_VERSION: ${{ needs.classify.outputs.normalized }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import importlib.util
+          import os
+          import py_compile
+          import shutil
+          import sys
+          import tarfile
+          import tempfile
+          import types
+          import yaml
+          from packaging.version import Version
+
+          expected = os.environ["EXPECTED_VERSION"]
+          work = tempfile.mkdtemp(prefix="rail-smoke-")
+          try:
+              with tarfile.open("rail-dev-source.tar.gz") as tar:
+                  tar.extractall(work, filter="data")
+              manifest = yaml.safe_load(open(os.path.join(work, "plugin.yaml")))
+              declared = str(manifest["version"]).strip()
+              assert declared == expected, f"tarball manifest version {declared!r} != {expected!r}"
+              assert Version(declared) == Version(expected)
+
+              # Install path A layout: load the root __init__.py exactly the way
+              # hermes_cli.plugins_loader.load_package does.
+              init_file = os.path.join(work, "__init__.py")
+              assert os.path.isfile(init_file), "root __init__.py missing from artifact"
+              parent = types.ModuleType("rail_smoke_parent")
+              parent.__path__ = []
+              parent.__package__ = "rail_smoke_parent"
+              sys.modules["rail_smoke_parent"] = parent
+              spec = importlib.util.spec_from_file_location(
+                  "rail_smoke_parent.layout", init_file,
+                  submodule_search_locations=[work],
+              )
+              module = importlib.util.module_from_spec(spec)
+              sys.modules["rail_smoke_parent.layout"] = module
+              spec.loader.exec_module(module)
+              assert callable(getattr(module, "register", None)), "register() not callable"
+
+              # Install path B: the shell hook must at least compile.
+              py_compile.compile(os.path.join(work, "hooks", "memtrace-rail.py"), doraise=True)
+              print(f"layout smoke OK: version={declared} register=callable hook=compiles")
+          finally:
+              shutil.rmtree(work, ignore_errors=True)
+          PY
+
+  promote:
+    name: Promote tested artifact to dev tag + prerelease
+    needs: [classify, build-smoke]
+    if: needs.classify.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Rebuild the deterministic artifact and verify it is byte-identical to
+      # the exact bytes that passed the smoke gate; no other source can ship.
+      - name: Rebuild and verify the exact tested digest
+        env:
+          DIGEST: ${{ needs.build-smoke.outputs.digest }}
+        run: |
+          set -euo pipefail
+          git archive --format=tar HEAD | gzip -n > rail-dev-source.tar.gz
+          ACTUAL="$(sha256sum rail-dev-source.tar.gz | awk '{print $1}')"
+          if [ "${ACTUAL}" != "${DIGEST}" ]; then
+            echo "::error title=Digest mismatch::rebuilt artifact ${ACTUAL} != tested ${DIGEST}"
+            exit 1
+          fi
+          echo "digest verified: ${ACTUAL}"
+      - name: Create the idempotent git tag
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.classify.outputs.tag }}
+          COMMIT_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/${REPO}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists; leaving it untouched (idempotent)."
+          else
+            gh api "repos/${REPO}/git/refs" -X POST -f "ref=refs/tags/${TAG}" -f "sha=${COMMIT_SHA}"
+            echo "Created tag ${TAG} at ${COMMIT_SHA}"
+          fi
+      - name: Create the GitHub prerelease (never latest stable)
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.classify.outputs.tag }}
+          COMMIT_SHA: ${{ github.sha }}
+          DIGEST: ${{ needs.build-smoke.outputs.digest }}
+          VERSION: ${{ needs.classify.outputs.normalized }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          NOTES="$(mktemp)"
+          cat > "${NOTES}" <<EOF
+          Dev-channel prerelease ${TAG}.
+
+          - Plugin version (PEP 440 normalized): ${VERSION}
+          - Commit: ${COMMIT_SHA}
+          - Source artifact: rail-dev-source.tar.gz (sha256 ${DIGEST})
+          - Channel: dev (prerelease). Stable main publication is unchanged and
+            is never replaced by a dev tag.
+          EOF
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --repo "${REPO}" --prerelease --notes-file "${NOTES}"
+          else
+            gh release create "${TAG}" --repo "${REPO}" --target "${COMMIT_SHA}" \
+              --prerelease --title "${TAG} (dev prerelease)" --notes-file "${NOTES}"
+          fi
+          gh release upload "${TAG}" rail-dev-source.tar.gz --repo "${REPO}" --clobber
