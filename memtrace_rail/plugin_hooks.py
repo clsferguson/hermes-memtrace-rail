@@ -11,6 +11,7 @@ which ``config.client_timeout_s()`` keeps the bounded subprocess call clear of.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from collections.abc import Callable
@@ -107,6 +108,36 @@ def _container_task_key(raw: str) -> str:
         return raw
 
 
+def _eligibility_surface(planned: object, cached: object, lookup: object) -> bool:
+    """True when the host presents the modern eligibility API in ANY form.
+
+    Positive legacy identification (Vera t_9790620d finding 2): the legacy
+    contract is the total absence of every eligibility marker --
+    ``_planned_backends``, ``_cached_env_on_backend`` and a three-argument
+    ``_lookup_active_env`` (the modern form; the older core's two-argument
+    lookup is not an eligibility API). A marker present in some form but
+    unusable makes the host a recognized/partial modern or unknown shape whose
+    proof inputs are unavailable: the caller must abstain, never take the
+    legacy read, because the native operation on such a host reports its own
+    planner/unavailability error rather than searching.
+    """
+    if planned is not None or cached is not None:
+        return True
+    if not callable(lookup):
+        return False
+    try:
+        parameters = list(inspect.signature(lookup).parameters.values())
+    except (ValueError, TypeError):
+        return True  # an unreadable signature is an unidentifiable shape: abstain
+    positional = sum(
+        1 for p in parameters
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                      inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    return positional >= 3 or any(p.kind is inspect.Parameter.VAR_POSITIONAL
+                                  for p in parameters)
+
+
 def _live_env(raw: str, key: str) -> tuple[str, str | None, bool]:
     """The terminal env the native file tool REUSES for this task.
 
@@ -156,10 +187,18 @@ def _live_env(raw: str, key: str) -> tuple[str, str | None, bool]:
       whose proof primitives are individually missing or noncallable abstains
       unproven with zero contacts -- never a fall-through to the legacy read
       and never an AttributeError-driven silent decision change.
-    - older core (c8187f24): no eligibility API -- the old ``_get_file_ops``
-      reuses ``_active_environments[key]`` as-is, so the legacy read (the exact
-      Rail parent's shape) is authoritative; no core upgrade is required. The
-      legacy read writes nothing.
+    - older core (c8187f24): the legacy contract is POSITIVELY identified by
+      the total absence of every eligibility marker (``_planned_backends``,
+      ``_cached_env_on_backend``, a three-argument ``_lookup_active_env``), so
+      the old ``_get_file_ops``'s ungated ``_active_environments[key]`` reuse
+      read is authoritative; no core upgrade is required. The legacy read
+      writes nothing. A marker present in any form but unusable (missing,
+      noncallable or raising) makes the host a recognized/partial modern or
+      unknown shape: its unavailable proof input abstains with zero contacts
+      and no writes, never the legacy read (Vera t_9790620d finding 2: on real
+      d8778557 a changed-only planner made the native operation report the
+      unavailable planner while the candidate returned a fixture block after
+      one contact).
     - no live seam at all (synthetic/fake core): nothing is cached anywhere ->
       proven miss; the cold chain is the only state.
     """
@@ -170,18 +209,23 @@ def _live_env(raw: str, key: str) -> tuple[str, str | None, bool]:
         return "", None, False
     try:
         planned = getattr(terminal_tool, "_planned_backends", None)
+        cached = getattr(terminal_tool, "_cached_env_on_backend", None)
+        lookup = getattr(terminal_tool, "_lookup_active_env", None)
+        lock = getattr(terminal_tool, "_env_lock", None)
         env = None
-        if callable(planned):
-            # Modern core (d8778557 shape): pure-read eligibility proof. The
-            # gate keeps requiring ``_planned_backends`` -- the older core
-            # (c8187f24) lacks it and takes the legacy read below, unchanged.
-            # Every pure primitive is individually checked: any missing or
-            # noncallable one is an unproven abstain with zero contacts --
-            # never a fall-through to the legacy read and never an
+        if _eligibility_surface(planned, cached, lookup):
+            # Modern core (d8778557 shape), or a host presenting the
+            # eligibility API in any form: the pure-read proof is the only
+            # authoritative reuse read. Every proof input is individually
+            # checked: an unavailable one (missing, noncallable or raising)
+            # is an unproven abstain with zero contacts and no writes --
+            # never a fall-through to the legacy read (which would route a
+            # seeded env where the native operation reports its own planner
+            # error; Vera t_9790620d finding 2) and never an
             # AttributeError-driven silent decision change (Quinn #602 Q1).
-            cached = getattr(terminal_tool, "_cached_env_on_backend", None)
-            lookup = getattr(terminal_tool, "_lookup_active_env", None)
-            lock = getattr(terminal_tool, "_env_lock", None)
+            if not callable(planned):
+                logger.debug("memtrace rail: eligibility planner unavailable; abstaining")
+                return "", None, False
             from terminal_backends.hosted_scope import admit_env, hosted_scope
             if not (callable(cached) and callable(lookup) and lock is not None
                     and callable(admit_env) and callable(hosted_scope)):
@@ -207,12 +251,12 @@ def _live_env(raw: str, key: str) -> tuple[str, str | None, bool]:
                         env = admit_env(candidate)
                         break
         else:
-            # Older core (c8187f24): no eligibility API -- the legacy ungated
+            # Legacy contract positively identified: no eligibility marker at
+            # all (the c8187f24 shape), so the legacy ungated
             # ``_active_environments[key]`` read is authoritative and writes
             # nothing. Synthetic core: no seam at all -> proven miss below.
             # UNCHANGED from the candidate (Quinn #602 Q1/Q4, Vera #612 Q5).
             active = getattr(terminal_tool, "_active_environments", None)
-            lock = getattr(terminal_tool, "_env_lock", None)
             if active is not None and lock is not None:
                 with lock:
                     env = active.get(key)

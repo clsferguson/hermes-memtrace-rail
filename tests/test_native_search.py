@@ -59,12 +59,12 @@ def test_synthesis_is_off_by_default():
 
 
 def test_opt_in_synthesizes_a_single_rg_command():
-    assert native_search_command({"pattern": "npm_get_proxy_host"}) == "rg npm_get_proxy_host"
+    assert native_search_command({"pattern": "npm_get_proxy_host"}) == "rg -e npm_get_proxy_host"
 
 
 def test_opt_in_quotes_pattern_glob_and_path():
     command = native_search_command({"pattern": "a|b", "file_glob": "*.py", "path": "src dir"})
-    assert command == "rg 'a|b' --glob '*.py' 'src dir'"
+    assert command == "rg -e 'a|b' --glob '*.py' -- 'src dir'"
 
 
 @pytest.mark.parametrize(
@@ -88,13 +88,80 @@ def test_unrepresentable_forms_are_skipped(args):
 def test_bounding_args_do_not_change_the_searched_query():
     assert native_search_command(
         {"pattern": "foo", "limit": 5, "offset": 2, "context": 1, "order": "discovery"}
-    ) == "rg foo"
+    ) == "rg -e foo"
 
 
 def test_forwarded_command_keeps_terminal_semantics():
     assert forwarded_command("terminal", {"command": "rg foo"}) == "rg foo"
     assert forwarded_command("terminal", {"command": "git status"}) is None
     assert forwarded_command("read_file", {"path": "x.py"}) is None
+
+
+# --- native semantic parity: explicit argument roles (Vera t_9790620d 1) -------
+
+
+def _native_rg(argv: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    """The stock native search's role mapping: ``rg -e <pattern> -- <operand>``
+    (hermes-agent d8778557 ``tools/builtin/files/search.py``)."""
+    return subprocess.run(["rg", *argv], cwd=str(cwd), capture_output=True, text=True, check=False)
+
+
+def _shell_run(command: str, cwd: Path) -> subprocess.CompletedProcess:
+    """Execute a synthesized command the way the router's shell does."""
+    return subprocess.run(command, shell=True, cwd=str(cwd), capture_output=True, text=True,
+                          check=False)
+
+
+def test_option_shaped_pattern_literal_is_an_expression_not_a_flag(tmp_path):
+    # An ordinary content query using the literal ``--count`` must match that
+    # expression: the pre-fix mapping synthesized ``rg --count .``, whose argv
+    # collected line counts instead (Vera: on both real pins the stock native
+    # search carries the pattern in an explicit ``-e`` role past an operand
+    # boundary). The synthesized roles compare to native results end to end.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "usage.txt").write_text("usage: --count counts lines\nnothing here\n")
+    native = _native_rg(["-e", "--count", "--", "."], repo)
+    assert native.returncode == 0
+    assert "usage: --count counts lines" in native.stdout
+    command = native_search_command({"pattern": "--count", "path": "."})
+    assert command == "rg -e --count -- ."
+    rail = _shell_run(command, repo)
+    assert rail.stdout == native.stdout
+    old = _shell_run("rg --count .", repo)  # the pre-fix shape
+    assert old.stdout != rail.stdout  # counts, not matches
+
+
+def test_option_shaped_path_operand_survives_the_boundary(tmp_path):
+    # A path operand that looks like an option is only faithful past the ``--``
+    # boundary; the stock native search places it there too.
+    repo = tmp_path / "repo"
+    odd = repo / "-odd"
+    odd.mkdir(parents=True)
+    (odd / "m.txt").write_text("MARKER_ODD\n")
+    native = _native_rg(["-e", "MARKER", "--", "-odd"], repo)
+    assert native.returncode == 0
+    assert "MARKER_ODD" in native.stdout
+    command = native_search_command({"pattern": "MARKER", "path": "-odd"})
+    assert command == "rg -e MARKER -- -odd"
+    rail = _shell_run(command, repo)
+    assert rail.stdout == native.stdout
+    old = _shell_run("rg -e MARKER -odd", repo)  # no boundary: parsed as flags
+    assert old.returncode != 0 or old.stdout != rail.stdout
+
+
+def test_pattern_glob_and_path_roles_compare_to_native(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("needle_py\n")
+    (repo / "b.txt").write_text("needle_txt\n")
+    native = _native_rg(["-e", "needle", "--glob", "*.py", "--", "."], repo)
+    assert "needle_py" in native.stdout
+    assert "needle_txt" not in native.stdout
+    command = native_search_command({"pattern": "needle", "file_glob": "*.py", "path": "."})
+    assert command == "rg -e needle --glob '*.py' -- ."
+    rail = _shell_run(command, repo)
+    assert rail.stdout == native.stdout
 
 
 # --- dispatch level (plugin path A) -----------------------------------------
@@ -126,8 +193,21 @@ def test_forwarded_payload_uses_the_bash_contract(fake_router, local_backend, op
                 task_id="", session_id="s1")
     payloads = [json.loads(call["stdin"]) for call in router.calls()]
     assert payloads[0]["tool_name"] == "Bash"
-    assert payloads[0]["tool_input"] == {"command": "rg foo --glob '*.py' src"}
+    assert payloads[0]["tool_input"] == {"command": "rg -e foo --glob '*.py' -- src"}
     assert payloads[1]["tool_input"] == {"command": "rg foo"}
+
+
+def test_option_shaped_pattern_payload_carries_explicit_roles(fake_router, local_backend,
+                                                               opt_in):
+    # Vera t_9790620d finding 1 payload semantics: the forwarded command keeps
+    # the explicit roles end to end, and a usable deny still blocks.
+    handler = make_pre_tool_call_handler()
+    with fake_router(reply=deny_reply("x")) as router:
+        directive = handler(tool_name="search_files",
+                            args={"pattern": "--count", "path": "."}, task_id="", session_id="s1")
+    assert directive is not None
+    payload = json.loads(router.calls()[0]["stdin"])
+    assert payload["tool_input"]["command"] == "rg -e --count -- ."
 
 
 def test_raw_search_ok_escape_is_inherited_by_the_router(monkeypatch, fake_router,
@@ -1697,18 +1777,22 @@ def test_reaper_phase0_overlap_retains_busy_env_under_the_proof(
 
 
 @pytest.mark.parametrize("fault", ["cached_missing", "lock_missing", "admit_missing",
-                                   "cached_raises", "hosted_raises"])
+                                   "cached_raises", "hosted_raises",
+                                   "planned_missing", "planned_noncallable", "planned_raises"])
 def test_modern_shape_with_unreadable_primitives_abstains_without_fallthrough(
     tmp_path, monkeypatch, isolated_core, fake_router, opt_in, fault
 ):
-    # Vera #612 criteria 3-4 (second half): separately fault the modern
-    # primitives as missing/unreadable/raising to DISTINGUISH abstention from
-    # a genuine miss, a legacy fallback or a synthetic miss. A recognized
-    # modern shape with an unreadable proof input abstains with zero contacts
-    # -- never a fall-through to the legacy read (which would route the seeded
-    # env) and never a collapse into the cold chain (which would route the
-    # registered override). Contract item 1: never an AttributeError-driven
-    # silent decision change.
+    # Vera #612 criteria 3-4 (second half) + Vera t_9790620d finding 2:
+    # separately fault the modern proof inputs -- the eligibility PLANNER
+    # (missing, noncallable, raising) and the cached/lock/admit/hosted
+    # primitives -- to DISTINGUISH abstention from a genuine miss, a legacy
+    # fall-through or a synthetic miss. A recognized modern shape with an
+    # unavailable proof input abstains with zero contacts and zero writes --
+    # never a fall-through to the legacy read (which would route the seeded
+    # env after one contact where the native operation reports its own
+    # planner error) and never a collapse into the cold chain (which would
+    # route the registered override). Contract item 1: never an
+    # AttributeError-driven silent decision change.
     terminal_tool = isolated_core
     if shutil.which("rg") is None:
         pytest.skip("ripgrep unavailable for the native search")
@@ -1732,19 +1816,43 @@ def test_modern_shape_with_unreadable_primitives_abstains_without_fallthrough(
             def _boom(k, backends):
                 raise RuntimeError("cached env unreadable")
             monkeypatch.setattr(terminal_tool, "_cached_env_on_backend", _boom)
-        else:  # hosted_raises
+        elif fault == "hosted_raises":
             from terminal_backends import hosted_scope as hs
             real_hosted_scope = hs.hosted_scope
 
             def _boom_scope():
                 raise RuntimeError("scope unreadable")
             monkeypatch.setattr(hs, "hosted_scope", _boom_scope)
+        elif fault == "planned_missing":
+            monkeypatch.delattr(terminal_tool, "_planned_backends")
+        elif fault == "planned_noncallable":
+            monkeypatch.setattr(terminal_tool, "_planned_backends", "not-callable")
+        else:  # planned_raises
+            def _boom_planned(task_id):
+                raise RuntimeError("planner unavailable")
+            monkeypatch.setattr(terminal_tool, "_planned_backends", _boom_planned)
+        if fault.startswith("planned_"):
+            # Native differential for the planner faults (Vera finding 2: on
+            # real d8778557 an eligible env plus a changed-only planner made
+            # the native operation report the unavailable planner, never
+            # search). The non-planner primitives fault INSIDE the cached
+            # lookup, where the core cold-creates and searches instead.
+            errored = _native_search(terminal_tool, task, "MARKER")
+            assert "MARKER_F" not in errored
+        # Zero-write instrument on the abstention: the hook records no lifecycle
+        # write on its own thread (#593 pure-read invariant, extended to the
+        # planner-fault shapes).
+        before = dict(terminal_tool._last_activity)
+        recorder = _WriteRecordingActivity(before)
+        monkeypatch.setattr(terminal_tool, "_last_activity", recorder)
         handler = make_pre_tool_call_handler()
         with fake_router(reply=deny_reply("hit")) as router:
             assert handler(tool_name="search_files",
                            args={"pattern": "MARKER", "path": "."},
                            task_id=task, session_id="s1") is None
         assert router.calls() == []  # abstain: zero contact (neither legacy nor cold route)
+        assert recorder.writes == []  # zero Rail-attributable lifecycle writes
+        assert dict(recorder) == before  # secondary: dict equality
     finally:
         if fault == "hosted_raises":
             # Restore the seam before the core's own cleanup reads it.

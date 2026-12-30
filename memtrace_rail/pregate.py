@@ -134,8 +134,12 @@ def native_search_command(args: object) -> str | None:
     args, a blank/non-string pattern, a file-name target, or a non-content
     result shape. Bounding/pagination knobs (``limit``, ``offset``, ``context``,
     ``order``) do not change what is searched, so they are ignored rather than
-    skipped. Values are shell-quoted, so a pattern containing metacharacters
-    stays one argv token and can never introduce a compound form.
+    skipped. Argument roles mirror the stock native search (Vera t_9790620d
+    finding 1): the pattern travels in an explicit ``-e`` operand, the glob in
+    ``--glob`` and the search path past the ``--`` boundary, so an option-shaped
+    literal is always the expression the query means, never a flag. Values are
+    shell-quoted, so a metacharacter stays one argv token and can never
+    introduce a compound form.
     """
     if not isinstance(args, dict):
         return None
@@ -146,13 +150,13 @@ def native_search_command(args: object) -> str | None:
     pattern = args.get("pattern")
     if not isinstance(pattern, str) or not pattern.strip():
         return None
-    parts = ["rg", shlex.quote(pattern)]
+    parts = ["rg", "-e", shlex.quote(pattern)]
     file_glob = args.get("file_glob")
     if isinstance(file_glob, str) and file_glob.strip():
         parts += ["--glob", shlex.quote(file_glob)]
     path = args.get("path")
     if isinstance(path, str) and path.strip():
-        parts.append(shlex.quote(path))
+        parts += ["--", shlex.quote(path)]
     return " ".join(parts)
 
 

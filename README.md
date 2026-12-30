@@ -47,9 +47,11 @@ the documented route contract is command-only: Memtrace documents `Bash`-style
 command from the tool args and forwards it under the existing verified contract:
 
 - only a plain content search (`target: "content"`, `output_mode: "content"`)
-  with a non-blank string `pattern` is forwarded; `file_glob`/`path` become
-  `--glob`/positional arguments, shell-quoted so a metacharacter pattern stays
-  one argv token and can never introduce a compound form;
+  with a non-blank string `pattern` is forwarded; the argument roles mirror the
+  stock native search — the pattern travels in an explicit `-e` operand,
+  `file_glob` in `--glob` and `path` past the `--` boundary, all shell-quoted so
+  a metacharacter or option-shaped literal stays one argv token, is always the
+  expression the query means, and can never introduce a compound form;
 - file-name searches (`target: "files"`) and aggregate result shapes
   (`output_mode: "count"`/`"files_only"`) are skipped before any backend
   contact; `limit`/`offset`/`context`/`order` bound the result, not the query,
@@ -235,7 +237,12 @@ points at a specific daemon.
   mirror was probed decision-identical to the wrapper on every shape tested at
   the current pin (the older core never reaches it); a modern shape with an
   individually unreadable proof primitive abstains unproven rather than falling
-  through. The router spawn is bound to that proven base
+  through. The legacy read is taken only on positive identification of the
+  legacy contract — the total absence of every eligibility marker — so a
+  recognized/partial modern or unknown host whose planner is missing,
+  noncallable or raising abstains with zero contacts and no writes instead of
+  replacing the native operation's own unavailability error. The router spawn
+  is bound to that proven base
   (`strict_cwd`): if the base dies between the check and the spawn, the call
   abstains with zero spawns instead of answering from the firing directory.
 - Path B (shell-hook) does not intercept a native `search_files` call at all: the
@@ -319,8 +326,9 @@ cadence, so none is declared here; native tracked `main` stays the update path.
 
 ### Release checklist
 
-1. Land the reviewed candidate on `main` (Quinn primary review, then Vera second
-   pass; no tag before both pass).
+1. Pass the three review stages against the exact candidate SHA (Quinn primary
+   → Quinn adversarial → Vera final), then obtain separate release approval
+   BEFORE moving tracked `main` (the update surface); no tag before approval.
 2. Bump `plugin.yaml` `version` to the next `YYYY.MM.NN` and add the matching
    `CHANGELOG.md` entry.
 3. `ruff check .` and `pytest -q` green.

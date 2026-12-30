@@ -8,6 +8,7 @@ detection, and the live version surface of this repository.
 from __future__ import annotations
 
 import importlib.util
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -199,23 +200,104 @@ def test_plan_rejects_non_dev_manifest(tmp_path):
         rv.plan(manifest, changelog, [], "e" * 40)
 
 
-# --- live surface ----------------------------------------------------------
+# --- live surface (channel-aware) --------------------------------------------
 
-def test_live_manifest_is_a_dev_prerelease_matching_the_tag():
-    manifest = REPO_ROOT / "plugin.yaml"
+
+def _copy_tree(tmp_path: Path) -> tuple[Path, Path]:
+    """A disposable copy of the real manifest/changelog version surfaces."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    manifest = tree / "plugin.yaml"
+    manifest.write_text((REPO_ROOT / "plugin.yaml").read_text())
+    changelog = tree / "CHANGELOG.md"
+    changelog.write_text((REPO_ROOT / "CHANGELOG.md").read_text())
+    return manifest, changelog
+
+
+def _stamp_stable(version: str, manifest: Path, changelog: Path, *, date: str) -> None:
+    """Stable-channel stamp: the release tool is dev-only by design ("this tool
+    never rewrites it on ``main``"), so a separately approved stable promotion
+    rewrites the same two surfaces directly (README checklist step 2)."""
+    text = manifest.read_text()
+    manifest.write_text(re.sub(r"(?m)^version:\s*\S+\s*$", f"version: {version}", text, count=1))
+    changelog_text = changelog.read_text()
+    if re.search(re.escape(f"## [{version}]"), changelog_text):
+        return
+    heading = f"## [{version}] - {date}\n\n"
+    match = re.search(r"(?m)^## \[", changelog_text)
+    assert match is not None, "changelog has no entry heading to insert above"
+    changelog.write_text(changelog_text[: match.start()] + heading + changelog_text[match.start():])
+
+
+def _live_version_guard(manifest: Path, changelog_text: str) -> str:
+    """The channel-aware live version guard; returns the detected channel.
+
+    Vera t_9790620d finding 3: the dev-only normalizer previously ran on the
+    live manifest twice, so a stable stamp (``2026.12.01``, no dev prerelease
+    component) failed both live checks. Each channel keeps its full consistency
+    check: dev -- normalized round-trip, padded tag derivation, validate;
+    stable -- CalVer shape and verbatim changelog synchronization.
+    """
     version = rv._read_manifest_version(manifest)
-    assert rv.normalize(version) == version
+    entries = rv.CHANGELOG_HEADING_RE.findall(changelog_text)
+    assert entries, "CHANGELOG.md must declare at least one entry"
+    try:
+        normalized = rv.normalize(version)
+    except ValueError:
+        assert rv.CALVER_RE.match(version), f"stable manifest version is not CalVer: {version!r}"
+        assert entries[0] == version, (
+            f"CHANGELOG newest entry {entries[0]!r} != manifest {version!r}"
+        )
+        return "stable"
+    assert normalized == version, f"manifest version is not normalized: {version!r}"
     tag = rv.tag_from_version(version)
     assert rv.DEV_TAG_RE.fullmatch(tag)
     assert rv.normalize(tag) == version
     rv.validate(version, tag)
+    assert entries[0] == normalized
+    return "dev"
+
+
+def test_live_manifest_version_matches_its_channel():
+    channel = _live_version_guard(REPO_ROOT / "plugin.yaml",
+                                  (REPO_ROOT / "CHANGELOG.md").read_text())
+    assert channel in ("dev", "stable")
 
 
 def test_live_changelog_newest_entry_equals_manifest():
-    changelog = (REPO_ROOT / "CHANGELOG.md").read_text()
-    entries = rv.CHANGELOG_HEADING_RE.findall(changelog)
+    version = rv._read_manifest_version(REPO_ROOT / "plugin.yaml")
+    entries = rv.CHANGELOG_HEADING_RE.findall((REPO_ROOT / "CHANGELOG.md").read_text())
     assert entries, "CHANGELOG.md must declare at least one entry"
-    assert entries[0] == rv.normalize(rv._read_manifest_version(REPO_ROOT / "plugin.yaml"))
+    expected = version if not _is_dev_version(version) else rv.normalize(version)
+    assert entries[0] == expected
+
+
+def _is_dev_version(version: str) -> bool:
+    try:
+        rv.normalize(version)
+    except ValueError:
+        return False
+    return True
+
+
+def test_copied_tree_dev_bump_passes_the_live_guard(tmp_path):
+    # Exercise a real copied-tree dev bump (not just a helper fixture): the
+    # release tool stamps the copied manifest and changelog, and the
+    # channel-aware guard passes on the dev channel.
+    manifest, changelog = _copy_tree(tmp_path)
+    rv.stamp("v2026.12.00-dev.3", manifest, changelog, date="2026-12-30")
+    assert rv._read_manifest_version(manifest) == "2026.12.0.dev3"
+    assert _live_version_guard(manifest, changelog.read_text()) == "dev"
+
+
+def test_copied_tree_stable_stamp_passes_the_live_guard(tmp_path):
+    # The exact reproduced blocker: stamping both surfaces with a stable
+    # ``2026.12.01`` used to fail the dev-only live checks ("missing dev
+    # prerelease component"); the channel-aware guard passes on stable.
+    manifest, changelog = _copy_tree(tmp_path)
+    _stamp_stable("2026.12.01", manifest, changelog, date="2026-12-31")
+    assert rv._read_manifest_version(manifest) == "2026.12.01"
+    assert _live_version_guard(manifest, changelog.read_text()) == "stable"
 
 
 # --- CLI -------------------------------------------------------------------
