@@ -18,7 +18,7 @@ must equal it.
 
 Sequencing is deterministic and collision-safe: ``resolve`` walks month slots
 from ``NN=00`` upward and, within the first slot not occupied by a stable tag,
-walks ``dev.N`` from ``1`` upward, skipping any tag that already exists. Month
+walks ``dev.N`` monotonically above the highest published sequence. Month
 rollover starts a fresh ``YYYY.MM`` series (``NN`` again begins at ``00``).
 Tags are never reused: a tag that exists at a different commit means the stamp
 must be advanced before publishing.
@@ -52,6 +52,7 @@ import argparse
 import datetime as _dt
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -109,7 +110,7 @@ def resolve(month: str | None = None, tags: list[str] | None = None) -> str:
 
     Deterministic collision-safe sequencing: walk ``NN`` slots from ``00``
     upward; skip any slot occupied by a stable ``vYYYY.MM.NN`` tag; within the
-    first free slot walk ``dev.N`` from ``1`` upward and return the first
+    first free slot advance above the highest existing ``dev.N`` and return the next
     unused ``vYYYY.MM.NN-dev.N``. Raises ``ValueError`` if every probed slot is
     taken (defensive).
     """
@@ -121,10 +122,15 @@ def resolve(month: str | None = None, tags: list[str] | None = None) -> str:
         slot = f"v{month}.{nn:02d}"
         if slot in existing:
             continue  # stable release occupies the slot; advance to the next NN
-        for n in range(1, 1000):
-            tag = f"{slot}-dev.{n}"
-            if tag not in existing:
-                return tag
+        prefix = f"{slot}-dev."
+        published = [
+            int(tag.removeprefix(prefix))
+            for tag in existing
+            if tag.startswith(prefix) and tag.removeprefix(prefix).isdigit()
+        ]
+        n = max(published, default=0) + 1
+        if n < 1000:
+            return f"{prefix}{n}"
         raise ValueError(f"slot {slot} exhausted dev sequence")
     raise ValueError(f"month {month} exhausted all NN slots")
 
@@ -231,6 +237,65 @@ def plan(manifest: Path, changelog: Path, tags: list[str], sha: str) -> dict[str
     }
 
 
+def automatic_tag(
+    manifest: Path, changelog: Path, refs: dict[str, str], sha: str, date: str
+) -> str:
+    """Keep an exact existing release on retry; otherwise pick the next free version."""
+    current = plan(manifest, changelog, list(refs), sha)["tag"]
+    if refs.get(current) == sha:
+        return current
+    return resolve(date[:7].replace("-", "."), list(refs))
+
+
+def read_tag_refs(path: Path) -> dict[str, str]:
+    """Parse a successful git ls-remote --refs tag query."""
+    refs: dict[str, str] = {}
+    for line in path.read_text().splitlines():
+        sha, ref = line.split()
+        if not re.fullmatch(r"[0-9a-f]{40}", sha) or not ref.startswith("refs/tags/"):
+            raise ValueError("unexpected remote tag reference")
+        name = ref.removeprefix("refs/tags/")
+        if name in refs and refs[name] != sha:
+            raise ValueError(f"ambiguous remote tag {name}")
+        refs[name] = sha
+    return refs
+
+
+def prepare_candidate(version: str, date: str, root: Path) -> str:
+    """Create the same metadata-only commit for each checkout of the same source."""
+    def git(*args: str, env: dict[str, str] | None = None) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=root, env=env, check=True,
+            capture_output=True, text=True,
+        ).stdout.strip()
+
+    base = git("rev-parse", "HEAD")
+    if git("status", "--porcelain"):
+        raise ValueError("release candidate checkout is not clean")
+    manifest, changelog = root / "plugin.yaml", root / "CHANGELOG.md"
+    normalized = normalize(version)
+    current = plan(manifest, changelog, [], base)["normalized"]
+    if current == normalized:
+        return base
+    stamp(normalized, manifest, changelog, date=date)
+    if plan(manifest, changelog, [], base)["normalized"] != normalized:
+        raise ValueError("candidate version does not match its metadata")
+    git("add", "--", "plugin.yaml", "CHANGELOG.md")
+    timestamp = git("show", "-s", "--format=%ct", base)
+    env = dict(
+        os.environ,
+        GIT_AUTHOR_NAME="github-actions[bot]",
+        GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com",
+        GIT_COMMITTER_NAME="github-actions[bot]",
+        GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com",
+        GIT_AUTHOR_DATE=f"@{timestamp} +0000",
+        GIT_COMMITTER_DATE=f"@{timestamp} +0000",
+    )
+    git("-c", "commit.gpgsign=false", "commit", "-m",
+        f"chore(dev): stamp {normalized}", env=env)
+    return git("rev-parse", "HEAD")
+
+
 def _main_classify() -> int:
     tag = os.environ.get("DEV_RELEASE_TAG", "")
     sha = os.environ.get("COMMIT_SHA", "")
@@ -274,10 +339,26 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--tags-file", default=None,
                         help="file with existing tags, one per line (default: stdin)")
 
+    p_auto = sub.add_parser("auto-plan", help="choose a dev tag using remote tag targets")
+    p_auto.add_argument("--refs-file", required=True)
+    p_auto.add_argument("--date", required=True)
+    p_prepare = sub.add_parser("prepare", help="stamp a deterministic candidate commit")
+    p_prepare.add_argument("--version", required=True)
+    p_prepare.add_argument("--date", required=True)
+
     args = parser.parse_args(argv)
     try:
         if args.mode is None or args.mode == "classify":
             return _main_classify()
+        if args.mode == "auto-plan":
+            print(automatic_tag(
+                Path("plugin.yaml"), Path("CHANGELOG.md"),
+                read_tag_refs(Path(args.refs_file)), os.environ.get("COMMIT_SHA", ""), args.date,
+            ))
+            return 0
+        if args.mode == "prepare":
+            print(prepare_candidate(args.version, args.date, Path.cwd()))
+            return 0
         if args.mode == "resolve":
             tags = (Path(args.tags).read_text().splitlines() if args.tags
                     else sys.stdin.read().splitlines())
@@ -303,7 +384,7 @@ def main(argv: list[str] | None = None) -> int:
             for key, value in fields.items():
                 print(f"{key}={value}")
             return 0
-    except ValueError as exc:
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 2
     parser.error(f"unknown mode: {args.mode}")

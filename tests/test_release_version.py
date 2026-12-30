@@ -337,3 +337,67 @@ def test_cli_classify_env_mode():
 
 def test_cli_unknown_mode_fails():
     assert _run("bogus").returncode != 0
+
+# --- automatic workflow metadata selection ---------------------------------
+
+def test_auto_release_selects_next_and_reuses_identical_tag(tmp_path):
+    manifest, changelog = _fixture(tmp_path, "2026.12.0.dev2")
+    changelog.write_text("## [2026.12.0.dev2] - 2026-12-30\n")
+    old_sha, new_sha = "a" * 40, "b" * 40
+    tags = {"v2026.12.00-dev.2": old_sha}
+    assert rv.automatic_tag(manifest, changelog, tags, new_sha, "2026-12-30") == (
+        "v2026.12.00-dev.3"
+    )
+    assert rv.automatic_tag(manifest, changelog, tags, old_sha, "2027-01-01") == (
+        "v2026.12.00-dev.2"
+    )
+    assert rv.automatic_tag(manifest, changelog, tags, new_sha, "2027-01-01") == (
+        "v2027.01.00-dev.1"
+    )
+    rv.stamp("v2026.12.00-dev.3", manifest, changelog, date="2026-12-30")
+    # Resume when the metadata commit was pushed but the tag did not make it.
+    assert rv.automatic_tag(manifest, changelog, tags, new_sha, "2026-12-30") == (
+        "v2026.12.00-dev.3"
+    )
+
+
+def test_resolve_never_reuses_gap():
+    assert rv.resolve("2026.12", ["v2026.12.00-dev.3"]) == "v2026.12.00-dev.4"
+
+
+def test_remote_tag_parser(tmp_path):
+    f = tmp_path / "refs"
+    f.write_text(f"{'a' * 40}\trefs/tags/v2026.12.00-dev.2\n")
+    assert rv.read_tag_refs(f) == {"v2026.12.00-dev.2": "a" * 40}
+    f.write_text("bad\trefs/heads/main\n")
+    with pytest.raises(ValueError):
+        rv.read_tag_refs(f)
+
+
+def test_prepare_candidate_reproducible_across_checkouts(tmp_path):
+    first = tmp_path / "first"
+    first.mkdir()
+    _manifest, changelog = _fixture(first, "2026.12.0.dev2")
+    changelog.write_text("## [2026.12.0.dev2] - 2026-12-30\n")
+    (first / "source.py").write_text("print('unchanged')\n")
+
+    def git(root, *args):
+        return subprocess.run(
+            ["git", *args], cwd=root, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    git(first, "init")
+    git(first, "add", ".")
+    git(first, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-m", "source")
+    base = git(first, "rev-parse", "HEAD")
+    second = tmp_path / "second"
+    git(tmp_path, "clone", str(first), str(second))
+    a = rv.prepare_candidate("2026.12.0.dev3", "2026-12-30", first)
+    b = rv.prepare_candidate("2026.12.0.dev3", "2026-12-30", second)
+    assert a == b and a != base
+    assert git(first, "diff", "--name-only", base, a).splitlines() == [
+        "CHANGELOG.md", "plugin.yaml",
+    ]
+    assert rv.prepare_candidate("2026.12.0.dev3", "2026-12-30", first) == a
+    assert git(first, "status", "--porcelain") == ""

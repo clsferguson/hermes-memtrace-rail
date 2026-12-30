@@ -79,7 +79,10 @@ def test_promote_is_prerelease_only_never_latest(wf):
     assert "--prerelease" in promote
     assert ":latest" not in promote
     assert "gh release upload" in promote  # source artifact ships with the release
-    assert "idempotent" in promote.lower()
+    assert "--verify-tag" in promote
+    assert "--clobber" not in promote
+    assert "gh release download" in promote
+    assert "TAG_SHA" in promote and "CANDIDATE_SHA" in promote
 
 
 def test_promote_verifies_exact_tested_digest(wf):
@@ -123,3 +126,20 @@ def test_actionlint_passes():
         [actionlint, str(WORKFLOW), str(STABLE_CI)], check=False, capture_output=True, text=True,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+def test_each_gate_recreates_and_checks_candidate(wf):
+    for name in ("test", "build-smoke", "promote"):
+        step = wf["jobs"][name]["steps"][1]
+        assert step["env"]["CANDIDATE"] == "${{ needs.classify.outputs.candidate-sha }}"
+        assert "prepare --version" in step["run"]
+        assert 'test "${ACTUAL}" = "${CANDIDATE}"' in step["run"]
+
+
+def test_dev_promotion_is_serialized_and_guards_branch_head(wf):
+    assert wf["concurrency"]["cancel-in-progress"] is False
+    for name in ("classify", "test", "build-smoke"):
+        assert wf["jobs"][name]["steps"][0]["with"]["persist-credentials"] is False
+    promote = WORKFLOW.read_text().split("  promote:", 1)[1]
+    assert "git ls-remote --exit-code origin refs/heads/dev" in promote
+    assert "git push origin" in promote and "--force" not in promote
+    assert "refs/heads/main" not in promote

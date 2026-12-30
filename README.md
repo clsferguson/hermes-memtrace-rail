@@ -354,14 +354,15 @@ prereleases without touching stable `main` semantics — full contract in
   promotion.
 - `.github/workflows/dev-release.yml` (push to `dev`, or a manual dispatch that
   must name `dev` exactly) gates classify → test → build-smoke → promote: the
-  tag is derived from and collision-checked against the committed manifest, the
-  full suite runs, and a deterministic source tarball (sha256 digest, real
-  loader-pattern smoke) ships as a prerelease asset. A dev tag is never
+  workflow automatically selects the next CalVer dev version and stamps the manifest
+  and changelog, the full suite tests that exact commit, and promotion fast-forwards
+  dev and publishes the matching deterministic source artifact. Re-runs at the same
+  release commit do not bump the version again. A dev tag is never
   reclassified as stable; `main`'s CI workflow is unchanged.
 - Native updates: an unpinned install tracks `main` HEAD only — tags never drive
   update checks — so a dev prerelease can never be selected accidentally; a dev
   checkout requires an explicit `--ref <40-char sha>` pin.
-- Tooling: `python3 scripts/release_version.py resolve|stamp|plan|validate|normalize`
+- Tooling: `python3 scripts/release_version.py resolve|stamp|plan|auto-plan|prepare|validate|normalize`
   (offline, stdlib only; tested by `tests/test_release_version.py`).
 
 ## License

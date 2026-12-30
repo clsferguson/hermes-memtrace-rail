@@ -3,10 +3,9 @@ name: Dev release
 # Publish the dev-channel prerelease when the long-lived ``dev`` branch is
 # pushed, or manually dispatched against dev. Gate order, all GitHub-hosted:
 #
-#   classify      derive + validate the CalVer dev tag (vYYYY.MM.NN-dev.N) from
-#                 the committed plugin.yaml version; changelog synchronization
-#                 check; collision/idempotency check against origin tags (a tag
-#                 already at this exact SHA => skip)
+#   classify      choose the next dev CalVer from remote tags and create a
+#                 deterministic metadata-only commit (or reuse the exact
+#                 already-stamped commit on retry).
 #   test          ruff + the full pytest suite (versioning guards and the
 #                 release-tool tests run inside it)
 #   build-smoke   deterministic source tarball (git archive | gzip -n) + sha256
@@ -35,7 +34,7 @@ permissions: {}
 
 concurrency:
   group: dev-release-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   classify:
@@ -55,41 +54,37 @@ jobs:
       tag: ${{ steps.classify.outputs.tag }}
       version: ${{ steps.classify.outputs.version }}
       normalized: ${{ steps.classify.outputs.normalized }}
-      candidate-tag: ${{ steps.classify.outputs.candidate_tag }}
+      candidate-sha: ${{ steps.classify.outputs.candidate_sha }}
+      stamp-date: ${{ steps.classify.outputs.stamp_date }}
       skip: ${{ steps.classify.outputs.skip }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Derive, validate and collision-check the dev tag
+      - name: Select version and prepare exact dev candidate
         id: classify
         env:
           COMMIT_SHA: ${{ github.sha }}
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh api "repos/${REPO}/git/matching-refs/tags/" --paginate --jq '.[].ref' \
-            | sed 's|^refs/tags/||' > /tmp/existing_tags || true
-          OUT="$(python3 scripts/release_version.py plan --tags-file /tmp/existing_tags)"
-          echo "${OUT}" >> "${GITHUB_OUTPUT}"
-          TAG="$(printf '%s\n' "${OUT}" | sed -n 's/^tag=//p')"
-          if [ "$(printf '%s\n' "${OUT}" | sed -n 's/^tag_exists=//p')" = "true" ]; then
-            TAG_SHA="$(gh api "repos/${REPO}/git/ref/tags/${TAG}" --jq .object.sha)"
-            if [ "${TAG_SHA}" = "${COMMIT_SHA}" ]; then
-              echo "skip=true" >> "${GITHUB_OUTPUT}"
-              echo "Idempotent: ${TAG} already exists at ${COMMIT_SHA}; nothing to publish."
-            else
-              echo "::error title=Dev tag collision::${TAG} exists at ${TAG_SHA}, not ${COMMIT_SHA} — advance the dev version (scripts/release_version.py resolve, then stamp) before merging to dev"
-              exit 2
-            fi
-          else
-            echo "skip=false" >> "${GITHUB_OUTPUT}"
+          REMOTE_HEAD="$(git ls-remote --exit-code origin refs/heads/dev | cut -f1)"
+          if [ "${REMOTE_HEAD}" != "${COMMIT_SHA}" ]; then
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+            echo "Not the current dev head; skipping stale run."
+            exit 0
           fi
+          git ls-remote --refs origin 'refs/tags/*' > /tmp/tag_refs
+          DATE="$(date -u +%F)"
+          TAG="$(python3 scripts/release_version.py auto-plan --refs-file /tmp/tag_refs --date "${DATE}")"
+          VERSION="$(python3 scripts/release_version.py normalize "${TAG}")"
+          CANDIDATE="$(python3 scripts/release_version.py prepare --version "${VERSION}" --date "${DATE}")"
+          printf 'tag=%s\nversion=%s\nnormalized=%s\ncandidate_sha=%s\nstamp_date=%s\nskip=false\n' \
+            "${TAG}" "${VERSION}" "${VERSION}" "${CANDIDATE}" "${DATE}" >> "${GITHUB_OUTPUT}"
 
   test:
     name: Lint + test suite (dev gate)
     needs: classify
+    if: needs.classify.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -98,6 +93,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Recreate and verify exact stamped candidate
+        env:
+          VERSION: ${{ needs.classify.outputs.normalized }}
+          STAMP_DATE: ${{ needs.classify.outputs.stamp-date }}
+          CANDIDATE: ${{ needs.classify.outputs.candidate-sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL="$(python3 scripts/release_version.py prepare --version "${VERSION}" --date "${STAMP_DATE}")"
+          test "${ACTUAL}" = "${CANDIDATE}"
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
@@ -123,6 +127,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Recreate and verify exact stamped candidate
+        env:
+          VERSION: ${{ needs.classify.outputs.normalized }}
+          STAMP_DATE: ${{ needs.classify.outputs.stamp-date }}
+          CANDIDATE: ${{ needs.classify.outputs.candidate-sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL="$(python3 scripts/release_version.py prepare --version "${VERSION}" --date "${STAMP_DATE}")"
+          test "${ACTUAL}" = "${CANDIDATE}"
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
@@ -203,7 +216,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
+          persist-credentials: true
+      - name: Recreate and verify exact stamped candidate
+        env:
+          VERSION: ${{ needs.classify.outputs.normalized }}
+          STAMP_DATE: ${{ needs.classify.outputs.stamp-date }}
+          CANDIDATE: ${{ needs.classify.outputs.candidate-sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL="$(python3 scripts/release_version.py prepare --version "${VERSION}" --date "${STAMP_DATE}")"
+          test "${ACTUAL}" = "${CANDIDATE}"
       # Rebuild the deterministic artifact and verify it is byte-identical to
       # the exact bytes that passed the smoke gate; no other source can ship.
       - name: Rebuild and verify the exact tested digest
@@ -218,25 +240,38 @@ jobs:
             exit 1
           fi
           echo "digest verified: ${ACTUAL}"
-      - name: Create the idempotent git tag
+      - name: Fast-forward dev to the tested metadata stamp and verify the tag
         env:
           REPO: ${{ github.repository }}
           TAG: ${{ needs.classify.outputs.tag }}
-          COMMIT_SHA: ${{ github.sha }}
+          BASE_SHA: ${{ github.sha }}
+          CANDIDATE_SHA: ${{ needs.classify.outputs.candidate-sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if gh api "repos/${REPO}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
-            echo "Tag ${TAG} already exists; leaving it untouched (idempotent)."
-          else
-            gh api "repos/${REPO}/git/refs" -X POST -f "ref=refs/tags/${TAG}" -f "sha=${COMMIT_SHA}"
-            echo "Created tag ${TAG} at ${COMMIT_SHA}"
+          REMOTE_HEAD="$(git ls-remote --exit-code origin refs/heads/dev | cut -f1)"
+          if [ "${REMOTE_HEAD}" != "${BASE_SHA}" ] && [ "${REMOTE_HEAD}" != "${CANDIDATE_SHA}" ]; then
+            echo "::error::dev changed while testing; refusing stale publication"
+            exit 1
           fi
+          TAG_SHA="$(git ls-remote --refs origin "refs/tags/${TAG}" | cut -f1)"
+          if [ -n "${TAG_SHA}" ] && [ "${TAG_SHA}" != "${CANDIDATE_SHA}" ]; then
+            echo "::error::Tag collision; refusing to change an existing tag"
+            exit 1
+          fi
+          if [ "${REMOTE_HEAD}" != "${CANDIDATE_SHA}" ]; then
+            # The repository-scoped GITHUB_TOKEN does not recursively trigger push workflows.
+            git push origin "HEAD:refs/heads/dev"
+          fi
+          if [ -z "${TAG_SHA}" ]; then
+            gh api "repos/${REPO}/git/refs" -X POST -f "ref=refs/tags/${TAG}" -f "sha=${CANDIDATE_SHA}"
+          fi
+          test "$(git ls-remote --exit-code --refs origin "refs/tags/${TAG}" | cut -f1)" = "${CANDIDATE_SHA}"
       - name: Create the GitHub prerelease (never latest stable)
         env:
           REPO: ${{ github.repository }}
           TAG: ${{ needs.classify.outputs.tag }}
-          COMMIT_SHA: ${{ github.sha }}
+          COMMIT_SHA: ${{ needs.classify.outputs.candidate-sha }}
           DIGEST: ${{ needs.build-smoke.outputs.digest }}
           VERSION: ${{ needs.classify.outputs.normalized }}
           GH_TOKEN: ${{ github.token }}
@@ -252,10 +287,31 @@ jobs:
           - Channel: dev (prerelease). Stable main publication is unchanged and
             is never replaced by a dev tag.
           EOF
-          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
-            gh release edit "${TAG}" --repo "${REPO}" --prerelease --notes-file "${NOTES}"
+          # List releases with pagination and fail on API errors, rather than
+          # mistaking a failed lookup for a missing release.
+          gh api "repos/${REPO}/releases" --paginate --jq '.[] | {tag_name,draft,prerelease,assets: [.assets[]|{name}]}' > /tmp/releases.jsonl
+          jq -s --arg tag "${TAG}" '[.[] | select(.tag_name == $tag)]' /tmp/releases.jsonl > /tmp/dev-release.json
+          COUNT="$(jq length /tmp/dev-release.json)"
+          if [ "${COUNT}" = 1 ]; then
+            test "$(jq -r '.[0].prerelease' /tmp/dev-release.json)" = "true"
+            if jq -e '.[0].assets[] | select(.name == "rail-dev-source.tar.gz")' /tmp/dev-release.json >/dev/null; then
+              mkdir -p /tmp/rail-existing-asset
+              gh release download "${TAG}" --repo "${REPO}" --pattern rail-dev-source.tar.gz --dir /tmp/rail-existing-asset
+              test "$(sha256sum /tmp/rail-existing-asset/rail-dev-source.tar.gz | awk '{print $1}')" = "${DIGEST}"
+            else
+              gh release upload "${TAG}" rail-dev-source.tar.gz --repo "${REPO}"
+            fi
+            if [ "$(jq -r '.[0].draft' /tmp/dev-release.json)" = "true" ]; then
+              gh release edit "${TAG}" --repo "${REPO}" --draft=false --prerelease --latest=false
+            fi
+          elif [ "${COUNT}" = 0 ]; then
+            gh release create "${TAG}" rail-dev-source.tar.gz --repo "${REPO}" --verify-tag \
+              --prerelease --latest=false --title "${TAG} (dev prerelease)" --notes-file "${NOTES}"
           else
-            gh release create "${TAG}" --repo "${REPO}" --target "${COMMIT_SHA}" \
-              --prerelease --title "${TAG} (dev prerelease)" --notes-file "${NOTES}"
+            echo "::error::Ambiguous dev release records"
+            exit 1
           fi
-          gh release upload "${TAG}" rail-dev-source.tar.gz --repo "${REPO}" --clobber
+          gh release view "${TAG}" --repo "${REPO}" --json isDraft,isPrerelease --jq '(.isDraft == false and .isPrerelease == true)' | grep -qx true
+          mkdir -p /tmp/rail-verified-asset
+          gh release download "${TAG}" --repo "${REPO}" --pattern rail-dev-source.tar.gz --dir /tmp/rail-verified-asset
+          test "$(sha256sum /tmp/rail-verified-asset/rail-dev-source.tar.gz | awk '{print $1}')" = "${DIGEST}"

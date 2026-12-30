@@ -36,11 +36,10 @@ publication semantics or production.
   manual dispatch that must name `dev` exactly). Owned-fork + exact-ref guarded
   (`clsferguson/hermes-memtrace-rail`), `permissions: {}` top-level with least-privilege
   per job, all actions SHA-pinned, `GITHUB_TOKEN` the only credential.
-- **Gate order:** `classify` (derive + validate the CalVer dev tag from the committed
-  manifest, changelog sync check, collision/idempotency check against origin tags) →
+- **Gate order:** `classify` (validate committed metadata, choose the next unused CalVer dev tag from remote tags, prepare an exact metadata-only candidate commit) →
   `test` (ruff + full pytest suite) → `build-smoke` (deterministic source tarball under
   a sha256 digest; extracted-layout smoke through the real Hermes plugin loader pattern)
-  → `promote` (rebuild and re-verify the exact tested digest; idempotent git tag; GitHub
+  → `promote` (rebuild and re-verify the exact tested digest; fast-forward dev to the tested stamp, verify the git tag, then GitHub
   **prerelease** with the tarball asset, digest and version metadata).
 - **Never:** the dev channel never publishes a stable tag, never touches `main`, and a dev
   tag is never reclassified or promoted as stable by the main-only CI workflow.
@@ -66,13 +65,18 @@ unaffected by anything on `dev`.
 
 `scripts/release_version.py resolve --month YYYY.MM` computes the next unused dev tag
 deterministically: it walks `NN` slots from `00` upward, skips any slot occupied by a
-stable `vYYYY.MM.NN` tag, and within the first free slot walks `dev.N` from `1` upward,
-returning the first unused `vYYYY.MM.NN-dev.N`. Tags are **never reused**:
+stable `vYYYY.MM.NN` tag, and within the first free slot advances beyond its highest
+published dev sequence. Tags are **never reused**:
 
-- If the committed version's tag already exists at the **same** commit SHA, the publish
-  step is idempotent and skipped (a re-run publishes nothing new).
-- If it exists at a **different** SHA, `classify` fails with an instruction to advance the
-  dev version (`resolve`, then `stamp`) before merging — no silent tag reuse.
+- The GitHub Actions workflow automatically stamps the next version in `plugin.yaml`
+  and the newest changelog heading. Every gate independently recreates the exact
+  metadata-only commit from the original checkout and checks its SHA.
+- Promotion makes only a normal fast-forward update to `dev` and checks the tag's
+  exact target before publication. Incomplete releases at the same candidate can
+  be repaired without rewriting an existing tag or replacing an existing asset.
+- An existing tag at the same exact commit is reused on manual dispatch; stale
+  runs cannot promote over a newer dev head. The GitHub Actions token's stamp push
+  doesn't trigger recursive push workflows.
 - **Month rollover:** when the calendar month changes, the next release starts a fresh
   `YYYY.MM` series and `NN` begins again at `00` (the existing month's tags are untouched).
 - The **immutable SHA** is carried twice: the git tag `vYYYY.MM.NN-dev.N` pinned to the
@@ -86,12 +90,9 @@ returning the first unused `vYYYY.MM.NN-dev.N`. Tags are **never reused**:
 2. Create or reuse `dev` from the verified stable baseline; merge the candidate and the
    release-infrastructure candidate into `dev` with plain merges — no force-push, no
    unrelated branches. Resolve version-surface conflicts in favor of the dev stamp.
-3. Stamp the CalVer dev version: `python3 scripts/release_version.py resolve` for the
-   next unused tag, then `stamp --version <normalized>` (rewrites `plugin.yaml` and the
-   changelog heading); edit the changelog entry body. Commit on the feature branch before
-   merging.
-4. Push `dev` to the owned origin; the dev-release workflow publishes the prerelease
-   after all gates pass. Verify the remote SHA, the tag and the prerelease artifact
+3. Push `dev` to the owned origin. No manual version stamp is needed: the workflow
+   creates the next CalVer stamp and publishes the tested prerelease automatically.
+4. Verify the workflow run and the published release. Verify the remote SHA, the tag and the prerelease artifact
    digest.
 
 ### Rollback notes
@@ -109,7 +110,7 @@ returning the first unused `vYYYY.MM.NN-dev.N`. Tags are **never reused**:
 
 The dev gate verifies: manifest/changelog version synchronization (`plan` rejects drift),
 the CalVer tag derivation and padded human-facing form (`tag_from_version`), collision-safe
-sequencing and idempotent tag handling (`resolve` + the classify skip/collision paths),
+sequencing and idempotent tag handling (`resolve` + automatic candidate selection),
 the full suite including both channel guards (`test_versioning.py`,
 `test_release_version.py`), and the extracted source artifact loading through the real
 Hermes plugin loader pattern with a callable `register()` (`build-smoke`). The native
