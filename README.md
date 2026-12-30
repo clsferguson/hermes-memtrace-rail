@@ -37,6 +37,34 @@ Memtrace's documented fail-open semantics intend.
   Explicit bounded reads stay native: `read_file` with `offset`/`limit`, and
   `get_source_window` via the Memtrace MCP when it is healthy.
 
+## Native `search_files` coverage (opt-in)
+
+`search_files` is a coverage gap in the same class as terminal discovery, but
+the documented route contract is command-only: Memtrace documents `Bash`-style
+`tool_input.command` for `--host generic` and does not pin enforcement for a
+`Grep`/`Read` `tool_name`. Rather than send an undocumented dialect, set
+`MEMTRACE_RAIL_NATIVE_SEARCH=*** and the adapter synthesizes a single `rg`
+command from the tool args and forwards it under the existing verified contract:
+
+- only a plain content search (`target: "content"`, `output_mode: "content"`)
+  with a non-blank string `pattern` is forwarded; `file_glob`/`path` become
+  `--glob`/positional arguments, shell-quoted so a metacharacter pattern stays
+  one argv token and can never introduce a compound form;
+- file-name searches (`target: "files"`) and aggregate result shapes
+  (`output_mode: "count"`/`"files_only"`) are skipped before any backend
+  contact; `limit`/`offset`/`context`/`order` bound the result, not the query,
+  so they are ignored;
+- every other Rail guarantee is unchanged and shared with the terminal path:
+  opt-in only, local-backend locality gate, cwd anchoring, `MEMTRACE_RAW_SEARCH`
+  escape, and fail-open on miss/error/timeout/outage. A Rail `deny` blocks the
+  `search_files` call and delivers the symbol context as the tool result.
+
+`read_file` stays unintercepted by design (bounded reads are native; see
+above). Path B accepts the same widened hook `matcher`
+(`"^(terminal|search_files)$"`), but a native `search_files` call abstains there:
+the hook child cannot prove the workspace the search really runs in (see
+Limitations), so Path B's native-search coverage requires Path A.
+
 ## Install (both paths opt-in)
 
 ### Path A — Hermes plugin (recommended)
@@ -81,6 +109,7 @@ else changes; `memtrace rail` state is untouched.
 | `MEMTRACE_RAIL_BIN` | memtrace CLI path (default: `memtrace` on PATH) |
 | `MEMTRACE_RAIL_HOOK_TIMEOUT_S` | router subprocess timeout (default 5 s, clamped 0.1–30 s, then kept below the host hook budget — see Failure semantics) |
 | `MEMTRACE_RAIL_REPO_ID` | explicit `--repo-id` override (unset: Memtrace resolves cwd→repo) |
+| `MEMTRACE_RAIL_NATIVE_SEARCH` | opt-in (`1`/`true`/`yes`/`on`): also forward the native `search_files` tool (default off — see Native `search_files` coverage) |
 
 Rail's own variables are inherited unchanged by the router subprocess, so
 mode and escape semantics stay yours: `MEMTRACE_RAIL`
@@ -150,6 +179,81 @@ points at a specific daemon.
   owned-surface gate decides whether it matches anything. Pin
   `MEMTRACE_RAIL_REPO_ID` when cwd→repo resolution is ambiguous. The
   shell-hook payload's `cwd` is likewise the firing process's cwd.
+- Native `search_files` cwd anchoring differs from the terminal path on
+  purpose: Hermes file tools search in the task's LIVE terminal env cwd when a
+  cached env is reused for the call (a terminal `cd` moves it; a registered
+  override does not), else cold-create the base from the task's cwd override,
+  else the session's recorded cwd, else the terminal config cwd
+  (`TERMINAL_CWD`) — never the adapter process cwd, which on a multi-directory
+  host is an unrelated workspace. The opt-in anchors a forwarded search to that
+  same effective base under one "proven effective LOCAL workspace, or abstain"
+  contract, and every step must be proven against the installed core's own
+  resolver — never approximated:
+  - the reuse lookup uses the native FILE TOOL's keys and shape (backend plan
+    eligibility `_lookup_active_env(key, None, backends)` on cores with the
+    eligibility API; the legacy env-cache read on older cores, which reuse a
+    cached env ungated — no core upgrade required). An env cached under the
+    originating raw task id while the call collapses to another key is not
+    reused by the search, so it is not honored here either;
+  - the reused object's OWN backend tag must be demonstrably local. Configured
+    locality is not effective locality: an inherited `docker`/`ssh`-tagged env
+    really is searched on an older core, and a router lookup there resolves an
+    index store on another machine;
+  - the cold chain resolves under the core's own task-id normalization (an empty
+    callback task value collapses to `default`, the record the native search
+    really reads); a present cwd override wins over both lower-priority bases
+    exactly as the core's truthiness chain honors it -- any truthy value,
+    whitespace and `Path`-like objects included -- and is routed only when
+    proven: Rail proves strings, so a truthy non-str override abstains rather
+    than falling through to a base the search never reaches;
+  - at the config fallback the core's file-ops wrapper rescue (a fill-only
+    session record from the surviving wrapper's cwd snapshot) is authoritative
+    only when that fill lands on the key the cold creation reads
+    (`session_cwd_key`); with a bound conversation key the search never sees it;
+  - every resolved base must be an absolute, enterable directory (`isdir` +
+    executable) whose literal and natively resolved spellings identify the SAME
+    physical directory: the native search enters through a bash `cd` (logical
+    `..` -- `A/link/..` is the parent of the literal path `A`) while the router
+    spawn enters through `Popen(cwd=)` (physical -- the same spelling is the
+    link target's parent `B`). An ambiguous spelling (`~/chosen`, a relative
+    path, a symlink-escaping `..`) identifies different directories, so it
+    abstains before any router contact.
+  A resolved base keeps its path identity (trimming decides emptiness only),
+  because `workspace` and `workspace ` are sibling directories. Anything
+  unproven -- a failed lookup, an absent base, a present-but-unproven reuse (an
+  untagged object, or one whose cwd names no workspace), a non-local reuse, a
+  non-canonical or identity-ambiguous base -- passes through with zero router
+  contact, so a Rail `deny` can never substitute a wrong-workspace result for
+  the native hit nor mask the native error of a removed workspace. The hook's
+  eligibility proof is read-only: it calls the lookup's own primitives
+  (`_cached_env_on_backend` + `admit_env`, mirroring `_lookup_active_env`'s key
+  loop) under its own `_env_lock` entry, minus the lookup's `_last_activity`
+  activity write -- on hit, genuine miss and admission refusal alike. The hook
+  records no lifecycle write on any outcome, so an abstaining call never defers
+  idle reaping, never rolls a fresh native timestamp back, and cannot race the
+  reaper's lock-free phase-0 refresh (a core property, not an adapter one). The
+  mirror was probed decision-identical to the wrapper on every shape tested at
+  the current pin (the older core never reaches it); a modern shape with an
+  individually unreadable proof primitive abstains unproven rather than falling
+  through. The router spawn is bound to that proven base
+  (`strict_cwd`): if the base dies between the check and the spawn, the call
+  abstains with zero spawns instead of answering from the firing directory.
+- Path B (shell-hook) does not intercept a native `search_files` call at all: the
+  hook child is a fresh process, so the parent's live env and session/override
+  records are invisible to it and the wire carries no per-call workspace field —
+  the configured cwd cannot be proved to be the workspace the native search
+  really uses (a parent `cd` moves it). It abstains (no directive, no router
+  contact) rather than emit a deny anchored to a stale workspace, the same
+  coverage-for-correctness trade as the task-bound abstention below. Path A,
+  running in-process, sees those records and gates exactly.
+- Path B (shell-hook) locality is conservative for task-bound calls: the hook
+  runs in a fresh child process that cannot see the parent's in-memory
+  task-override registry, and the wire carries no authoritative backend field,
+  so a task's `device`/`ssh` binding is unproven in the child. Path B forwards
+  only an unbound call whose configured backend is demonstrably local; a
+  task-bound call passes through (Path A, running in-process, sees the binding
+  and gates exactly). This trades Path B coverage for never routing a
+  device-bound call as local.
 - The Memtrace MCP `get_source_window` tool was parked (unregistered) during
   design verification; MCP-side live verification is a limitation, not a
   blocker for this adapter.

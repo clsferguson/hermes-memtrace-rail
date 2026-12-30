@@ -72,6 +72,67 @@ class FakeRouter:
         return [json.loads(line) for line in Path(self.capture).read_text().splitlines() if line.strip()]
 
 
+def install_fake_core(monkeypatch, *, env_type: str = "local", overrides: dict | None = None,
+                      session_cwd: str | None = None, config_cwd: str | None = None) -> None:
+    """Install a fake importable Hermes core (``tools.terminal_tool``) that
+    reports the given terminal backend, mirroring the real core's resolution:
+    a bound override (``device``, ``ssh`` with a host) wins over the config.
+    ``config_cwd`` is the terminal config cwd (``TERMINAL_CWD``/backend default)
+    Hermes file tools resolve a relative search path against; it defaults to the
+    process cwd, mirroring the real core's local-backend default.
+    """
+    import sys
+    import types
+
+    fake = types.ModuleType("tools.terminal_tool")
+    fake.tool_session_cwd = lambda task_id: session_cwd
+    fake._get_env_config = lambda: {
+        "env_type": env_type,
+        "cwd": config_cwd if config_cwd is not None else os.getcwd(),
+    }
+    fake.resolve_task_overrides = lambda task_id: dict(overrides or {})
+
+    def task_env_type(config, task_overrides):
+        bound = task_overrides.get("env_type")
+        if bound in ("device",) or (bound == "ssh" and task_overrides.get("ssh_host")):
+            return bound
+        return config["env_type"]
+
+    fake.task_env_type = task_env_type
+    # Register the fake submodule; when the real ``tools`` package is importable
+    # (real-loader tests) shadow the attribute on it so ``tools.registry`` et al.
+    # still resolve, otherwise install a minimal fake package so the parent
+    # import succeeds in bare test environments.
+    monkeypatch.setitem(sys.modules, "tools.terminal_tool", fake)
+    tools_mod = sys.modules.get("tools")
+    if tools_mod is None:
+        try:
+            import tools  # noqa: F401
+            tools_mod = sys.modules.get("tools")
+        except ImportError:
+            tools_mod = None
+    if tools_mod is not None and hasattr(tools_mod, "__path__"):
+        monkeypatch.setattr(tools_mod, "terminal_tool", fake, raising=False)
+    else:
+        pkg = types.ModuleType("tools")
+        pkg.__path__ = []
+        pkg.terminal_tool = fake
+        monkeypatch.setitem(sys.modules, "tools", pkg)
+
+
+def block_core_import(monkeypatch) -> None:
+    """Make ``tools`` unimportable so the backend locality resolver fails to ""."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "tools", None)
+
+
+@pytest.fixture
+def local_backend(monkeypatch):
+    """A demonstrably local terminal backend for dispatch-level tests."""
+    install_fake_core(monkeypatch, env_type="local")
+
+
 @pytest.fixture
 def fake_router(tmp_path):
     def _make(**kwargs) -> FakeRouter:

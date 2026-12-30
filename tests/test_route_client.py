@@ -4,6 +4,7 @@ env passthrough, timeout, bounded state (matrix rows 3, 4, 9, 10, 11)."""
 from __future__ import annotations
 
 import json
+import os
 
 from memtrace_rail import route_client
 from tests.conftest import allow_reply, context_only_reply, deny_reply
@@ -92,3 +93,34 @@ def test_bounded_state_no_caching_between_calls(fake_router):
         second = route_client.call_route({"cwd": "/repo"}, timeout_s=10)
     assert len(router.calls()) == 2  # every call hits the router; nothing memoized
     assert first.decision == second.decision
+
+
+def test_strict_cwd_spawns_in_the_explicit_base_only(fake_router, tmp_path):
+    # Vera t_2a0fbccd finding 2: a native-search call anchors the router spawn to
+    # its proven base and nothing else. The legacy inheritance path (terminal
+    # commands) is untouched, so a strict call whose base is unusable must abstain
+    # with ZERO spawns rather than answer from the firing directory.
+    base = tmp_path / "strict-ws"
+    base.mkdir()
+    (base / "m.txt").write_text("MARKER\n")
+    with fake_router(reply=deny_reply("hit")) as router:
+        outcome = route_client.call_route({"cwd": str(base)}, timeout_s=10, strict_cwd=True)
+    assert not outcome.fail_open
+    assert router.calls()[0]["cwd"] == str(base)
+
+
+def test_strict_cwd_abstains_without_a_fallback_spawn(fake_router, tmp_path):
+    gone = tmp_path / "gone-ws"
+    gone.mkdir()
+    gone.rmdir()
+    with fake_router(reply=deny_reply("hit")) as router:
+        outcome = route_client.call_route({"cwd": str(gone)}, timeout_s=10, strict_cwd=True)
+    assert outcome.fail_open
+    assert outcome.decision is None
+    assert router.calls() == []  # no spawn in the inherited firing directory
+    # The terminal path keeps its documented legacy inheritance.
+    with fake_router(reply=deny_reply("hit")) as router:
+        legacy = route_client.call_route({"cwd": str(gone)}, timeout_s=10)
+    assert not legacy.fail_open
+    assert len(router.calls()) == 1
+    assert router.calls()[0]["cwd"] == os.getcwd()  # inherits the process cwd

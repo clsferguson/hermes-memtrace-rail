@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from . import config
+from . import backend, config
 
 
 @dataclass(frozen=True)
@@ -48,7 +48,8 @@ def build_argv(*, repo_id: str | None = None) -> list[str]:
     return argv
 
 
-def call_route(payload: Mapping[str, Any], *, timeout_s: float | None = None) -> RouteOutcome:
+def call_route(payload: Mapping[str, Any], *, timeout_s: float | None = None,
+               strict_cwd: bool = False) -> RouteOutcome:
     """Send one PreToolUse payload to the router; never raises, always fail-open.
 
     The router subprocess runs in the payload's trusted attempt ``cwd`` when
@@ -59,12 +60,25 @@ def call_route(payload: Mapping[str, Any], *, timeout_s: float | None = None) ->
     An absent/blank/non-directory trusted cwd inherits the process cwd, as
     before (a command that cannot run in its workdir cannot anchor the router
     there either).
+
+    ``strict_cwd`` binds the spawn to the proven base instead: a native-search
+    verdict is only meaningful for the workspace the search really runs in, so
+    an absent, non-directory or unenterable base abstains with ZERO spawns (a
+    fail-open outcome) rather than answering from an inherited firing directory
+    -- which would mask the native search's own cwd error for a removed
+    workspace (Vera t_2a0fbccd finding 2). The terminal path keeps the documented
+    inheritance fallback.
     """
     argv = build_argv(repo_id=config.repo_id_override())
     if timeout_s is None:
         timeout_s = config.client_timeout_s()
     route_cwd = payload.get("cwd") if isinstance(payload, Mapping) else None
-    if not (isinstance(route_cwd, str) and route_cwd.strip() and os.path.isdir(route_cwd)):
+    if strict_cwd:
+        if not backend.cwd_enterable(route_cwd if isinstance(route_cwd, str) else ""):
+            return RouteOutcome(
+                None, "native-search base is not enterable at the router spawn; abstaining"
+            )
+    elif not (isinstance(route_cwd, str) and route_cwd.strip() and os.path.isdir(route_cwd)):
         route_cwd = None
     try:
         proc = subprocess.run(

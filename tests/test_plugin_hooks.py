@@ -7,7 +7,7 @@ import json
 
 from memtrace_rail import register
 from memtrace_rail.plugin_hooks import make_pre_tool_call_handler, resolve_cwd
-from tests.conftest import allow_reply, deny_reply
+from tests.conftest import allow_reply, deny_reply, install_fake_core
 
 
 class MockContext:
@@ -28,7 +28,7 @@ def test_register_wires_exactly_one_pre_tool_call_hook():
     assert len(ctx.hooks["pre_tool_call"]) == 1
 
 
-def test_deny_returns_block_directive_with_rail_prefix(fake_router):
+def test_deny_returns_block_directive_with_rail_prefix(fake_router, local_backend):
     handler = make_pre_tool_call_handler()
     with fake_router(reply=deny_reply("Memtrace (find_symbol) result:\ntools.py:106-112")):
         directive = handler(tool_name="terminal", args={"command": "rg npm_get_proxy_host"},
@@ -39,14 +39,14 @@ def test_deny_returns_block_directive_with_rail_prefix(fake_router):
     assert "tools.py:106-112" in directive["message"]
 
 
-def test_allow_and_no_hit_return_none(fake_router):
+def test_allow_and_no_hit_return_none(fake_router, local_backend):
     handler = make_pre_tool_call_handler()
     with fake_router(reply=allow_reply()):
         assert handler(tool_name="terminal", args={"command": "rg zzz_nomatch"},
                        task_id="", session_id="s1") is None
 
 
-def test_non_terminal_tool_makes_no_router_call(fake_router):
+def test_non_terminal_tool_makes_no_router_call(fake_router, local_backend):
     handler = make_pre_tool_call_handler()
     with fake_router(reply=deny_reply("x")) as router:
         assert handler(tool_name="read_file", args={"path": "x.py"}, task_id="") is None
@@ -54,13 +54,13 @@ def test_non_terminal_tool_makes_no_router_call(fake_router):
     assert router.calls() == []  # zero backend contact for skipped commands
 
 
-def test_outage_fails_open_with_none(fake_router):
+def test_outage_fails_open_with_none(fake_router, local_backend):
     handler = make_pre_tool_call_handler()
     with fake_router(bin_path="/nonexistent/memtrace"):
         assert handler(tool_name="terminal", args={"command": "rg foo"}, task_id="") is None
 
 
-def test_workdir_arg_is_the_trusted_cwd(fake_router):
+def test_workdir_arg_is_the_trusted_cwd(fake_router, local_backend):
     handler = make_pre_tool_call_handler()
     with fake_router(reply=deny_reply("x")) as router:
         handler(tool_name="terminal",
@@ -76,7 +76,7 @@ def test_resolve_cwd_falls_back_to_process_cwd(monkeypatch):
     assert resolve_cwd({"workdir": "  /explicit  "}, "") == "/explicit"
 
 
-def test_missing_cwd_skips(fake_router, monkeypatch):
+def test_missing_cwd_skips(fake_router, monkeypatch, local_backend):
     handler = make_pre_tool_call_handler()
     monkeypatch.setattr("os.getcwd", lambda: (_ for _ in ()).throw(OSError("no cwd")))
     with fake_router(reply=deny_reply("x")) as router:
@@ -84,7 +84,7 @@ def test_missing_cwd_skips(fake_router, monkeypatch):
     assert router.calls() == []
 
 
-def test_handler_never_emits_approve(fake_router):
+def test_handler_never_emits_approve(fake_router, local_backend):
     handler = make_pre_tool_call_handler()
     with fake_router(reply=deny_reply("x")):
         directive = handler(tool_name="terminal", args={"command": "rg foo"}, task_id="")
@@ -95,15 +95,7 @@ def test_relative_workdir_is_anchored_to_the_session_cwd(monkeypatch, fake_route
     # Native terminal semantics: a relative workdir runs inside the session's
     # persistent shell, so it anchors against the recorded session cwd -- never
     # against the adapter process cwd (which may be an unrelated machine/dir).
-    import sys
-    import types
-
-    fake = types.ModuleType("tools.terminal_tool")
-    fake.tool_session_cwd = lambda task_id: "/session/cwd"
-    tools_pkg = types.ModuleType("tools")
-    tools_pkg.terminal_tool = fake
-    monkeypatch.setitem(sys.modules, "tools", tools_pkg)
-    monkeypatch.setitem(sys.modules, "tools.terminal_tool", fake)
+    install_fake_core(monkeypatch, session_cwd="/session/cwd")
     handler = make_pre_tool_call_handler()
     with fake_router(reply=deny_reply("x")) as router:
         handler(tool_name="terminal",
@@ -115,15 +107,7 @@ def test_relative_workdir_is_anchored_to_the_session_cwd(monkeypatch, fake_route
 def test_relative_workdir_without_session_base_fails_open(monkeypatch, fake_router):
     # No session cwd record: the relative workdir has no trusted base -> skip
     # forwarding entirely (no backend contact), rather than guessing a repo.
-    import sys
-    import types
-
-    fake = types.ModuleType("tools.terminal_tool")
-    fake.tool_session_cwd = lambda task_id: None
-    tools_pkg = types.ModuleType("tools")
-    tools_pkg.terminal_tool = fake
-    monkeypatch.setitem(sys.modules, "tools", tools_pkg)
-    monkeypatch.setitem(sys.modules, "tools.terminal_tool", fake)
+    install_fake_core(monkeypatch, session_cwd=None)
     handler = make_pre_tool_call_handler()
     with fake_router(reply=deny_reply("x")) as router:
         assert handler(tool_name="terminal",
@@ -132,15 +116,7 @@ def test_relative_workdir_without_session_base_fails_open(monkeypatch, fake_rout
 
 
 def test_session_cwd_preferred_over_process_cwd(monkeypatch, fake_router):
-    import sys
-    import types
-
-    fake = types.ModuleType("tools.terminal_tool")
-    fake.tool_session_cwd = lambda task_id: "/recorded/cwd"
-    tools_pkg = types.ModuleType("tools")
-    tools_pkg.terminal_tool = fake
-    monkeypatch.setitem(sys.modules, "tools", tools_pkg)
-    monkeypatch.setitem(sys.modules, "tools.terminal_tool", fake)
+    install_fake_core(monkeypatch, session_cwd="/recorded/cwd")
     monkeypatch.setattr("os.getcwd", lambda: "/process/cwd")
     handler = make_pre_tool_call_handler()
     with fake_router(reply=deny_reply("x")) as router:
@@ -149,7 +125,7 @@ def test_session_cwd_preferred_over_process_cwd(monkeypatch, fake_router):
     assert payload["cwd"] == "/recorded/cwd"
 
 
-def test_slow_router_fails_open_inside_the_callback_window(fake_router, monkeypatch):
+def test_slow_router_fails_open_inside_the_callback_window(fake_router, monkeypatch, local_backend):
     # A router slower than the client timeout must fail open (None) rather than
     # let the host abandon the callback at its fail-closed cap.
     monkeypatch.setenv("MEMTRACE_RAIL_HOOK_TIMEOUT_S", "0.05")
@@ -158,7 +134,7 @@ def test_slow_router_fails_open_inside_the_callback_window(fake_router, monkeypa
         assert handler(tool_name="terminal", args={"command": "rg foo"}, task_id="") is None
 
 
-def test_privacy_logs_carry_no_source_bodies(fake_router, caplog):
+def test_privacy_logs_carry_no_source_bodies(fake_router, caplog, local_backend):
     # The block directive carries the router result to the MODEL; debug logs must
     # not repeat source bodies or credentials on exceptional output paths.
     import logging

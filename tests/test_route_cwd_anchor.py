@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from memtrace_rail import route_client
-from tests.conftest import allow_reply, deny_reply
+from tests.conftest import allow_reply, deny_reply, install_fake_core
 from tests.test_real_loader import (
     FAKE_BIN,
     _find_hermes_workspace,
@@ -58,6 +58,9 @@ def test_real_dispatch_anchors_router_cwd_and_preserves_hit_escape_miss(tmp_path
         pytest.skip("no importable Hermes core found")
     monkeypatch.syspath_prepend(hermes_ws)
     from hermes_cli.plugins import PluginManager
+
+    # Deterministic locality (see test_real_loader): fake core, local backend.
+    install_fake_core(monkeypatch, env_type="local")
 
     home = tmp_path / "hermes-home"
     plugin_dir = _install_readme_layout(home)

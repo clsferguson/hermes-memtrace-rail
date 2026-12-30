@@ -11,6 +11,11 @@ below must always equal it; `tests/test_versioning.py` enforces that, the
 CalVer shape, and monotonic ordering under the same PEP 440 comparator the
 installed Hermes runtime uses for plugin update checks.
 
+## [2026.12.0.dev2] - 2026-12-30
+
+- Consolidates local backend and command gating, opt-in native search, workspace routing, read-only eligibility proof, and regression tests.
+- Development baseline for comprehensive independent review; not a stable promotion.
+
 ## [2026.12.0.dev1] - 2026-12-29
 
 Development prerelease for the opt-in dev channel (tag `v2026.12.00-dev.1`,

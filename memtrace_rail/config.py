@@ -108,3 +108,20 @@ def repo_id_override() -> str | None:
     """
     value = os.environ.get("MEMTRACE_RAIL_REPO_ID", "").strip()
     return value or None
+
+
+#: Truthy tokens for the native ``search_files`` opt-in. Anything else (unset,
+#: blank, ``0``/``off``/typo) leaves the tool unforwarded: the default is off.
+_TRUE_TOKENS = frozenset({"1", "true", "yes", "on"})
+
+
+def native_search_enabled() -> bool:
+    """Whether ``search_files`` calls are forwarded (narrow opt-in, default off).
+
+    ``search_files`` is a coverage gap in the same class as terminal discovery,
+    but the documented route contract is command-only, so forwarding it requires
+    synthesizing an ``rg`` command (see ``pregate.native_search_command``). The
+    opt-in is explicit because that synthesis is an adapter-side mapping, not a
+    contract Memtrace documents for a ``Grep``/``Read`` ``tool_name``.
+    """
+    return os.environ.get("MEMTRACE_RAIL_NATIVE_SEARCH", "").strip().lower() in _TRUE_TOKENS

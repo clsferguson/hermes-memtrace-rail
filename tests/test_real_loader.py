@@ -19,6 +19,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.conftest import install_fake_core
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FAKE_BIN = str(REPO_ROOT / "tests" / "fake_memtrace.py")
 
@@ -69,6 +71,11 @@ def test_real_loader_registers_hook_and_delivers_useful_deny(tmp_path, monkeypat
     monkeypatch.syspath_prepend(HERMES_WS)
     from hermes_cli.plugins import PluginManager
     from hermes_cli.plugins_discovery import _get_disabled_plugins, _get_enabled_plugins
+
+    # Deterministic locality: the real core's import chain needs full runtime
+    # deps (requests, ruamel) an isolated test env may lack; the fake core
+    # reports the local backend the handler's gate expects.
+    install_fake_core(monkeypatch, env_type="local")
 
     home = tmp_path / "hermes-home"
     plugin_dir = _install_readme_layout(home)
