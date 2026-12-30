@@ -204,8 +204,11 @@ def test_plan_rejects_non_dev_manifest(tmp_path):
 def test_live_manifest_is_a_dev_prerelease_matching_the_tag():
     manifest = REPO_ROOT / "plugin.yaml"
     version = rv._read_manifest_version(manifest)
-    assert rv.normalize(version) == "2026.12.0.dev1"
-    assert rv.tag_from_version(version) == "v2026.12.00-dev.1"
+    assert rv.normalize(version) == version
+    tag = rv.tag_from_version(version)
+    assert rv.DEV_TAG_RE.fullmatch(tag)
+    assert rv.normalize(tag) == version
+    rv.validate(version, tag)
 
 
 def test_live_changelog_newest_entry_equals_manifest():
