@@ -108,6 +108,35 @@ def _container_task_key(raw: str) -> str:
         return raw
 
 
+def _lookup_shape_supported(lookup: object) -> bool:
+    """True only when *lookup* is callable with a READABLE signature that
+    accepts the supported three positional arguments ``(key, fallback,
+    backends)`` -- the modern ``_lookup_active_env`` call shape (d8778557
+    ``_get_file_ops`` calls ``_lookup_active_env(task_id, None, backends)``).
+
+    Mere callability is not proof (Vera t_274436f3 finding 2): a host whose
+    lookup takes fewer positional arguments makes the native operation reject
+    the three-argument call with ``TypeError`` and report its own error, so a
+    mirror decision taken there is unfaithful. An incompatible arity or an
+    unreadable signature is unproven: the caller abstains with zero contacts
+    and zero writes. The signature is inspected, never called -- the mutating
+    native lookup itself is not invoked to discover the shape.
+    """
+    if not callable(lookup):
+        return False
+    try:
+        parameters = list(inspect.signature(lookup).parameters.values())
+    except (ValueError, TypeError):
+        return False
+    positional = sum(
+        1 for p in parameters
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                      inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    return positional >= 3 or any(p.kind is inspect.Parameter.VAR_POSITIONAL
+                                  for p in parameters)
+
+
 def _eligibility_surface(planned: object, cached: object, lookup: object) -> bool:
     """True when the host presents the modern eligibility API in ANY form.
 
@@ -126,16 +155,10 @@ def _eligibility_surface(planned: object, cached: object, lookup: object) -> boo
     if not callable(lookup):
         return False
     try:
-        parameters = list(inspect.signature(lookup).parameters.values())
+        inspect.signature(lookup)
     except (ValueError, TypeError):
         return True  # an unreadable signature is an unidentifiable shape: abstain
-    positional = sum(
-        1 for p in parameters
-        if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
-                      inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    )
-    return positional >= 3 or any(p.kind is inspect.Parameter.VAR_POSITIONAL
-                                  for p in parameters)
+    return _lookup_shape_supported(lookup)
 
 
 def _live_env(raw: str, key: str) -> tuple[str, str | None, bool]:
@@ -230,6 +253,18 @@ def _live_env(raw: str, key: str) -> tuple[str, str | None, bool]:
             if not (callable(cached) and callable(lookup) and lock is not None
                     and callable(admit_env) and callable(hosted_scope)):
                 logger.debug("memtrace rail: modern eligibility seam unreadable; abstaining")
+                return "", None, False
+            # Validate the lookup CALL SHAPE before treating the mirror as
+            # authoritative (Vera t_274436f3 finding 2): the planner/cache
+            # markers short-circuit the surface signature check, so mere
+            # callability is not proof here. The native three-argument call
+            # must be acceptable; an incompatible arity or unreadable shape
+            # makes the native operation report its own TypeError, so the
+            # mirror abstains with zero contacts and zero writes. The shape is
+            # inspected, never invoked -- the mutating native lookup is not
+            # called to discover it.
+            if not _lookup_shape_supported(lookup):
+                logger.debug("memtrace rail: modern lookup call shape unproven; abstaining")
                 return "", None, False
             backends = planned(raw)
             with lock:

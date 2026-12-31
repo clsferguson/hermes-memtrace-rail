@@ -280,23 +280,100 @@ def _is_dev_version(version: str) -> bool:
     return True
 
 
+def _history_tags(entries: list[str]) -> list[str]:
+    """Tag forms of copied changelog entries, for collision-safe resolve()."""
+    tags = []
+    for entry in entries:
+        if rv.CALVER_RE.fullmatch(entry):
+            tags.append(f"v{entry}")
+            continue
+        try:
+            tags.append(rv.tag_from_version(entry))
+        except ValueError:
+            continue  # an unmappable historical entry cannot collide
+    return tags
+
+
+def _next_dev_tag(entries: list[str]) -> str:
+    """A dev version guaranteed absent from the copied history: the next
+    unused slot for the newest entry's month, exactly as the release tool's
+    own collision-safe resolve() would pick it (Vera t_274436f3 finding 3:
+    a hardcoded stamp collides once a later release occupies it)."""
+    month = ".".join(entries[0].split(".")[:2])
+    return rv.resolve(month, _history_tags(entries))
+
+
+def _next_stable_tag(entries: list[str]) -> str:
+    """A stable version guaranteed absent from the copied history: the first
+    unoccupied NN slot of the newest entry's month."""
+    month = ".".join(entries[0].split(".")[:2])
+    occupied = {e for e in entries if rv.CALVER_RE.fullmatch(e)}
+    for nn in range(100):
+        candidate = f"{month}.{nn:02d}"
+        if candidate not in occupied:
+            return candidate
+    raise AssertionError(f"month {month} exhausted stable slots")
+
+
 def test_copied_tree_dev_bump_passes_the_live_guard(tmp_path):
     # Exercise a real copied-tree dev bump (not just a helper fixture): the
     # release tool stamps the copied manifest and changelog, and the
-    # channel-aware guard passes on the dev channel.
+    # channel-aware guard passes on the dev channel. The stamped version is
+    # DERIVED from the copied history (the next unused dev slot), never
+    # hardcoded: once a later release occupies dev.N, a hardcoded stamp
+    # re-stamps an already-present historical heading while the manifest moves
+    # backwards, and the strict guard rightly rejects the mismatch (Vera
+    # t_274436f3 finding 3). Both surfaces must really change.
     manifest, changelog = _copy_tree(tmp_path)
+    before_text = changelog.read_text()
+    entries = rv.CHANGELOG_HEADING_RE.findall(before_text)
+    assert entries, "copied changelog must declare at least one entry"
+    tag = _next_dev_tag(entries)
+    assert tag not in _history_tags(entries)  # absent from the copied history
+    rv.stamp(tag, manifest, changelog, date="2026-12-30")
+    assert rv._read_manifest_version(manifest) == rv.normalize(tag)
+    assert changelog.read_text() != before_text  # the changelog really changes
+    assert _live_version_guard(manifest, changelog.read_text()) == "dev"
+
+
+def test_copied_tree_dev_bump_control_hardcoded_history_rejected(tmp_path):
+    # Finding-3 mechanism control (Vera's next-release reproducer): with the
+    # copied history advanced one further (a valid dev.4 stamp on top), the
+    # OLD hardcoded re-stamp of dev.3 leaves the historical heading in place
+    # and moves the manifest backwards -- the strict guard rejects the
+    # mismatch. The derived next-unused version is absent from the advanced
+    # history, changes both surfaces, and passes the guard.
+    manifest, changelog = _copy_tree(tmp_path)
+    rv.stamp("v2026.12.00-dev.4", manifest, changelog, date="2026-12-31")
+    entries = rv.CHANGELOG_HEADING_RE.findall(changelog.read_text())
+    assert entries[0] == "2026.12.0.dev4"
     rv.stamp("v2026.12.00-dev.3", manifest, changelog, date="2026-12-30")
     assert rv._read_manifest_version(manifest) == "2026.12.0.dev3"
+    with pytest.raises(AssertionError):
+        _live_version_guard(manifest, changelog.read_text())
+    tag = _next_dev_tag(entries)
+    assert tag not in _history_tags(entries)
+    rv.stamp(tag, manifest, changelog, date="2026-12-30")
+    assert rv._read_manifest_version(manifest) == rv.normalize(tag)
     assert _live_version_guard(manifest, changelog.read_text()) == "dev"
 
 
 def test_copied_tree_stable_stamp_passes_the_live_guard(tmp_path):
     # The exact reproduced blocker: stamping both surfaces with a stable
-    # ``2026.12.01`` used to fail the dev-only live checks ("missing dev
-    # prerelease component"); the channel-aware guard passes on stable.
+    # version used to fail the dev-only live checks ("missing dev
+    # prerelease component"); the channel-aware guard passes on stable. The
+    # version is DERIVED absent from the copied history -- the same
+    # hardcoded-history assumption the dev fixture avoids (Vera t_274436f3
+    # finding 3) -- and both surfaces must really change.
     manifest, changelog = _copy_tree(tmp_path)
-    _stamp_stable("2026.12.01", manifest, changelog, date="2026-12-31")
-    assert rv._read_manifest_version(manifest) == "2026.12.01"
+    before_text = changelog.read_text()
+    entries = rv.CHANGELOG_HEADING_RE.findall(before_text)
+    assert entries, "copied changelog must declare at least one entry"
+    version = _next_stable_tag(entries)
+    assert version not in entries
+    _stamp_stable(version, manifest, changelog, date="2026-12-31")
+    assert rv._read_manifest_version(manifest) == version
+    assert changelog.read_text() != before_text  # the changelog really changes
     assert _live_version_guard(manifest, changelog.read_text()) == "stable"
 
 

@@ -113,6 +113,11 @@ def _shell_run(command: str, cwd: Path) -> subprocess.CompletedProcess:
 
 
 def test_option_shaped_pattern_literal_is_an_expression_not_a_flag(tmp_path):
+    # Integration parity with the real ``rg``: skipped only when the tool is
+    # absent (the existing convention); the CI dev workflow installs ripgrep
+    # (180a546), so this lane always exercises it.
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep unavailable for the native search")
     # An ordinary content query using the literal ``--count`` must match that
     # expression: the pre-fix mapping synthesized ``rg --count .``, whose argv
     # collected line counts instead (Vera: on both real pins the stock native
@@ -133,6 +138,8 @@ def test_option_shaped_pattern_literal_is_an_expression_not_a_flag(tmp_path):
 
 
 def test_option_shaped_path_operand_survives_the_boundary(tmp_path):
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep unavailable for the native search")
     # A path operand that looks like an option is only faithful past the ``--``
     # boundary; the stock native search places it there too.
     repo = tmp_path / "repo"
@@ -151,6 +158,8 @@ def test_option_shaped_path_operand_survives_the_boundary(tmp_path):
 
 
 def test_pattern_glob_and_path_roles_compare_to_native(tmp_path):
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep unavailable for the native search")
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "a.py").write_text("needle_py\n")
@@ -1778,7 +1787,8 @@ def test_reaper_phase0_overlap_retains_busy_env_under_the_proof(
 
 @pytest.mark.parametrize("fault", ["cached_missing", "lock_missing", "admit_missing",
                                    "cached_raises", "hosted_raises",
-                                   "planned_missing", "planned_noncallable", "planned_raises"])
+                                   "planned_missing", "planned_noncallable", "planned_raises",
+                                   "lookup_two_positional", "lookup_unreadable_signature"])
 def test_modern_shape_with_unreadable_primitives_abstains_without_fallthrough(
     tmp_path, monkeypatch, isolated_core, fake_router, opt_in, fault
 ):
@@ -1805,6 +1815,7 @@ def test_modern_shape_with_unreadable_primitives_abstains_without_fallthrough(
     try:
         native = _native_search(terminal_tool, task, "MARKER")
         assert "MARKER_F" in native  # an eligible env exists: a legacy fall-through WOULD route it
+        lookup_calls = []
         if fault == "cached_missing":
             monkeypatch.delattr(terminal_tool, "_cached_env_on_backend")
         elif fault == "lock_missing":
@@ -1827,10 +1838,24 @@ def test_modern_shape_with_unreadable_primitives_abstains_without_fallthrough(
             monkeypatch.delattr(terminal_tool, "_planned_backends")
         elif fault == "planned_noncallable":
             monkeypatch.setattr(terminal_tool, "_planned_backends", "not-callable")
-        else:  # planned_raises
+        elif fault == "planned_raises":
             def _boom_planned(task_id):
                 raise RuntimeError("planner unavailable")
             monkeypatch.setattr(terminal_tool, "_planned_backends", _boom_planned)
+        elif fault == "lookup_two_positional":
+            def _two_pos(key, fallback):
+                lookup_calls.append((key, fallback))
+            monkeypatch.setattr(terminal_tool, "_lookup_active_env", _two_pos)
+        else:  # lookup_unreadable_signature
+            class _OpaqueTwoPos:
+                # Unreadable signature shape: inspect.signature raises TypeError
+                # on the __signature__ attribute, so the call shape is
+                # unidentifiable (Vera t_274436f3 finding 2).
+                __signature__ = 42
+
+                def __call__(self, key, fallback):
+                    lookup_calls.append((key, fallback))
+            monkeypatch.setattr(terminal_tool, "_lookup_active_env", _OpaqueTwoPos())
         if fault.startswith("planned_"):
             # Native differential for the planner faults (Vera finding 2: on
             # real d8778557 an eligible env plus a changed-only planner made
@@ -1839,6 +1864,22 @@ def test_modern_shape_with_unreadable_primitives_abstains_without_fallthrough(
             # lookup, where the core cold-creates and searches instead.
             errored = _native_search(terminal_tool, task, "MARKER")
             assert "MARKER_F" not in errored
+        if fault.startswith("lookup_"):
+            # Native differential (Vera t_274436f3 finding 2): with the
+            # pre-fault file-ops wrapper popped, the native lookup call
+            # passes THREE positional arguments; the incompatible or
+            # unreadable call shape makes the native operation report its
+            # own TypeError, never search -- and the proof must not call
+            # the mutating native lookup to discover that.
+            from tools.builtin.files import tool as files_tool
+            files_tool._file_ops_cache.pop(
+                terminal_tool._resolve_container_task_id(task), None)
+            try:
+                errored = _native_search(terminal_tool, task, "MARKER")
+            except TypeError:
+                errored = "TypeError"
+            assert "MARKER_F" not in errored
+            assert lookup_calls == []
         # Zero-write instrument on the abstention: the hook records no lifecycle
         # write on its own thread (#593 pure-read invariant, extended to the
         # planner-fault shapes).
