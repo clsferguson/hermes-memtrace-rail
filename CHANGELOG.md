@@ -11,6 +11,20 @@ below must always equal it; `tests/test_versioning.py` enforces that, the
 CalVer shape, and monotonic ordering under the same PEP 440 comparator the
 installed Hermes runtime uses for plugin update checks.
 
+## [2027.01.01] - 2027-01-01
+
+### Fixed
+
+- Validate actual top-level CommonMark release headings, including malformed release labels, HTML comments and nested fenced examples.
+- Preserve visible, synchronized version stamps and reject invalid or out-of-order release history before writing metadata.
+- Enforce stable-only metadata in main CI and retain collision-safe prerelease sequencing and calendar rollover.
+
+### Maintenance
+
+- Pin the release-only Markdown parser and install it before release checks; no new plugin runtime dependency.
+- Clarify stable/dev release channels and the product rollback procedure.
+- No runtime plugin code changes since 2027.01.00.
+
 ## [2027.1.1.dev3] - 2027-01-01
 
 ## [2027.1.1.dev2] - 2027-01-01
