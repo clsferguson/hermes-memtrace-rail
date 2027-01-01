@@ -378,7 +378,8 @@ prereleases without touching stable `main` semantics — full contract in
   and changelog, the full suite tests that exact commit, and promotion fast-forwards
   dev and publishes the matching deterministic source artifact. Re-runs at the same
   release commit do not bump the version again. A dev tag is never
-  reclassified as stable; `main`'s CI workflow is unchanged.
+  reclassified as stable; the dev workflow never changes `main`, whose CI
+  separately enforces stable-only metadata.
 - Native updates: an unpinned install tracks `main` HEAD only — tags never drive
   update checks — so a dev prerelease can never be selected accidentally; a dev
   checkout requires an explicit `--ref <40-char sha>` pin.

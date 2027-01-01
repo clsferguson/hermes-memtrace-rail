@@ -341,19 +341,19 @@ def test_copied_tree_dev_bump_passes_the_live_guard(tmp_path):
 def test_dev_bump_control_hardcoded_history_rejected(tmp_path):
     # Finding-3 mechanism control (Vera's next-release reproducer): with the
     # copied history advanced one further (a valid dev.4 stamp on top), the
-    # OLD hardcoded re-stamp of dev.3 leaves the historical heading in place
-    # and moves the manifest backwards -- the strict guard rejects the
-    # mismatch. The derived next-unused version is absent from the advanced
+    # OLD hardcoded re-stamp of dev.3 would move the manifest backwards.
+    # Reject it before writing either file. The derived next-unused version
+    # is absent from the advanced
     # history, changes both surfaces, and passes the guard.
     manifest, changelog = _fixture(tmp_path)
     rv.stamp("v2026.12.00-dev.3", manifest, changelog, date="2026-12-30")
     rv.stamp("v2026.12.00-dev.4", manifest, changelog, date="2026-12-31")
     entries = rv.changelog_versions(changelog.read_text())
     assert entries[0] == "2026.12.0.dev4"
-    rv.stamp("v2026.12.00-dev.3", manifest, changelog, date="2026-12-30")
-    assert rv._read_manifest_version(manifest) == "2026.12.0.dev3"
-    with pytest.raises(AssertionError):
-        _live_version_guard(manifest, changelog.read_text())
+    before = manifest.read_text(), changelog.read_text()
+    with pytest.raises(ValueError, match="historical changelog release"):
+        rv.stamp("v2026.12.00-dev.3", manifest, changelog, date="2026-12-30")
+    assert (manifest.read_text(), changelog.read_text()) == before
     tag = _next_dev_tag(entries)
     assert tag not in _history_tags(entries)
     rv.stamp(tag, manifest, changelog, date="2026-12-30")
@@ -545,3 +545,83 @@ def test_stable_channel_gate_rejects_dev_metadata(tmp_path):
     result = _run("check-stable", "--manifest", str(manifest), "--changelog", str(changelog))
     assert result.returncode == 2
     assert "stable channel requires" in result.stderr
+
+
+@pytest.mark.parametrize("version", ["2026.12.00", "2026.12.0.dev3"])
+@pytest.mark.parametrize("heading", [
+    "  ## [2027.01.02.dev2]",
+    "   ## [2027-01.02]",
+    "## [2027. 01.02]",
+    "## [2027 .01.02]",
+    " ## [2027.01.02",
+    "  ## [2027.01.02]",
+])
+def test_release_gate_rejects_newest_heading_on_both_channels(tmp_path, version, heading):
+    manifest, changelog = _fixture(tmp_path, version)
+    changelog.write_text(f"{heading}\n## [{version}]\n")
+    if rv.CALVER_RE.fullmatch(version):
+        result = _run("check-stable", "--manifest", str(manifest), "--changelog", str(changelog))
+        assert result.returncode == 2
+        assert "changelog" in result.stderr
+    else:
+        with pytest.raises(ValueError, match="changelog"):
+            rv.plan(manifest, changelog, [], "a" * 40)
+    with pytest.raises(ValueError, match="changelog"):
+        rv.automatic_tag(manifest, changelog, {}, "a" * 40, "2027-01-01")
+
+
+@pytest.mark.parametrize("version", ["2026.12.00", "2026.12.0.dev3"])
+@pytest.mark.parametrize("fence", ["\x60\x60\x60", "\x60\x60\x60\x60", "~~~", "~~~~"])
+def test_code_examples_and_numbered_topics_are_not_releases(tmp_path, version, fence):
+    manifest, changelog = _fixture(tmp_path, version)
+    example = (
+        f"## [3. Troubleshooting]\n\n  {fence}markdown\n"
+        "## [2027.01.02.dev2]\n"
+        f"{fence[0] * (len(fence) - 1)}\n"
+        f"## [{version}]\n"
+        f"{fence}   \n\n"
+    )
+    real = f"  ## [{version}] - 2026-12-28\n"
+    changelog.write_text(example + real)
+    assert rv.changelog_versions(changelog.read_text()) == [version]
+    if rv.CALVER_RE.fullmatch(version):
+        assert _run("check-stable", "--manifest", str(manifest), "--changelog", str(changelog)).returncode == 0
+    else:
+        assert rv.plan(manifest, changelog, [], "a" * 40)["version"] == version
+    assert rv.automatic_tag(manifest, changelog, {}, "a" * 40, "2027-01-01") == "v2027.01.00-dev.1"
+    rv.stamp("v2027.01.00-dev.1", manifest, changelog, date="2027-01-01")
+    assert changelog.read_text() == example + "## [2027.1.0.dev1] - 2027-01-01\n\n" + real
+    assert rv.changelog_versions(changelog.read_text()) == ["2027.1.0.dev1", version]
+    assert rv.plan(manifest, changelog, [], "a" * 40)["version"] == "2027.1.0.dev1"
+
+
+@pytest.mark.parametrize("history", [
+    ["2026.12.0.dev3", "2026.12.00", "2026.12.0.dev4"],
+    ["2026.12.0.dev3", "2026.12.00", "2026.12.0.dev3"],
+    ["2026.12.00", "2026.12.0.dev3", "2026.12.00"],
+])
+def test_release_guards_reject_nonadjacent_order_or_duplicate(tmp_path, history):
+    manifest, changelog = _fixture(tmp_path, history[0])
+    changelog.write_text("".join(f"## [{entry}]\n" for entry in history))
+    with pytest.raises(ValueError, match="out of order|duplicate"):
+        rv.automatic_tag(manifest, changelog, {}, "a" * 40, "2027-01-01")
+    if rv.CALVER_RE.fullmatch(history[0]):
+        assert _run("check-stable", "--manifest", str(manifest), "--changelog", str(changelog)).returncode == 2
+    else:
+        with pytest.raises(ValueError, match="out of order|duplicate"):
+            rv.plan(manifest, changelog, [], "a" * 40)
+
+
+def test_same_slot_stable_boundary_preserves_descending_dev_sequence(tmp_path):
+    manifest, changelog = _fixture(tmp_path, "2026.12.0.dev3")
+    changelog.write_text("## [2026.12.0.dev3]\n## [2026.12.00]\n## [2026.12.0.dev2]\n")
+    assert rv.plan(manifest, changelog, [], "a" * 40)["version"] == "2026.12.0.dev3"
+
+
+def test_stamp_rejects_insertion_inside_unclosed_fence(tmp_path):
+    manifest, changelog = _fixture(tmp_path)
+    changelog.write_text("~~~markdown\n## [2026.12.00]\n")
+    before = manifest.read_text(), changelog.read_text()
+    with pytest.raises(ValueError, match="visible newest"):
+        rv.stamp("v2027.01.00-dev.1", manifest, changelog)
+    assert (manifest.read_text(), changelog.read_text()) == before

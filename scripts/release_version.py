@@ -63,24 +63,73 @@ DEV_PATTERN = rf"\d{{4}}\.{NORMALIZED_MONTH}\.(?:0|[1-9]\d?)\.dev(?:0|[1-9]\d*)"
 DEV_TAG_RE = re.compile(rf"^v(?P<year>\d{{4}})\.(?P<month>{PADDED_MONTH})\.(?P<nn>\d{{2}})-dev\.(?P<n>\d+)$")
 DEV_VERSION_RE = re.compile(rf"^{DEV_PATTERN}$")
 CALVER_RE = re.compile(rf"^{STABLE_PATTERN}$")
-# Recognize bracketed level-two headings independently of version validity.
-# A version-like label must be canonical; ordinary headings (e.g. Unreleased)
-# are not releases and are ignored. Never skip an invalid release to find an
-# older, valid one.
-CHANGELOG_HEADING_RE = re.compile(r"^##[ \t]+\[([^\]\r\n]*)(\]|$)", re.MULTILINE)
-VERSION_LIKE_RE = re.compile(r"^[ \t]*[vV]?\d+(?:\.|[ \t]*$)")
+# Supported release headings are top-level Markdown ATX H2s with a bracketed
+# version label. Up to three leading spaces are allowed; fenced examples and
+# ordinary topic headings are ignored. Validation and insertion share offsets.
+CHANGELOG_HEADING_RE = re.compile(r"^ {0,3}##[ \t]+\[([^\]\r\n]*)(\]|$)")
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+VERSION_LIKE_RE = re.compile(
+    r"^[ \t]*[vV]?(?:[0-9]{4}(?:[ \t]*$|[ \t]*[.\-_/](?:[^ \t]|[ \t]+[0-9]|$))"
+    r"|[0-9]+[.\-_/][0-9])"
+)
+
+
+def _release_headings(text: str) -> list[tuple[int, str]]:
+    """Find release positions outside fenced code, rejecting invalid labels."""
+    entries = []
+    fence = ""
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        content = line.rstrip("\r\n")
+        marker = FENCE_RE.match(content)
+        if fence:
+            if (marker and marker[1][0] == fence[0]
+                    and len(marker[1]) >= len(fence) and not marker[2].strip()):
+                fence = ""
+        elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            fence = marker[1]
+        else:
+            match = CHANGELOG_HEADING_RE.match(content)
+            if match and VERSION_LIKE_RE.match(match[1]):
+                label = match[1]
+                if not match[2] or not (CALVER_RE.fullmatch(label) or DEV_VERSION_RE.fullmatch(label)):
+                    raise ValueError(f"invalid changelog release heading: {label!r}")
+                entries.append((offset, label))
+        offset += len(line)
+    return entries
+
+
+def validate_changelog_order(entries: list[str]) -> None:
+    """Require unique versions, descending slots and descending dev ordinals.
+
+    Stable and dev entries from the same slot may straddle one another; a
+    stable entry must not hide an inversion or duplicate within that slot.
+    """
+    seen = set()
+    previous_slot = None
+    previous_dev = None
+    for version in entries:
+        if version in seen:
+            raise ValueError(f"duplicate changelog release: {version!r}")
+        seen.add(version)
+        parts = version.split(".")
+        slot = tuple(map(int, parts[:3]))
+        if previous_slot is not None and slot > previous_slot:
+            raise ValueError(f"changelog release slot out of order: {version!r}")
+        if slot != previous_slot:
+            previous_dev = None
+        if len(parts) == 4:
+            ordinal = int(parts[3].removeprefix("dev"))
+            if previous_dev is not None and ordinal >= previous_dev:
+                raise ValueError(f"changelog development sequence out of order: {version!r}")
+            previous_dev = ordinal
+        previous_slot = slot
 
 
 def changelog_versions(text: str) -> list[str]:
-    """Return chronological release headings, rejecting malformed versions."""
-    entries = []
-    for match in CHANGELOG_HEADING_RE.finditer(text):
-        label, close = match.groups()
-        if not VERSION_LIKE_RE.match(label):
-            continue
-        if not close or not (CALVER_RE.fullmatch(label) or DEV_VERSION_RE.fullmatch(label)):
-            raise ValueError(f"invalid changelog release heading: {label!r}")
-        entries.append(label)
+    """Return newest-first release versions, validating the whole history."""
+    entries = [label for _, label in _release_headings(text)]
+    validate_changelog_order(entries)
     return entries
 
 
@@ -204,21 +253,24 @@ def stamp(version: str, manifest: Path, changelog: Path, *, date: str | None = N
         raise ValueError(f"manifest has no single version line: {manifest!s}")
     new_text = re.sub(r"(?m)^version:\s*\S+\s*$", f"version: {normalized}", text, count=1)
     changelog_text = changelog.read_text()
-    entries = changelog_versions(changelog_text)
+    headings = _release_headings(changelog_text)
+    entries = [label for _, label in headings]
+    validate_changelog_order(entries)
+    if normalized in entries and entries[0] != normalized:
+        raise ValueError(f"cannot restamp a historical changelog release: {normalized!r}")
+    if normalized not in entries:
+        day = date or _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%d")
+        heading = f"## [{normalized}] - {day}\n\n"
+        if headings:
+            offset = headings[0][0]
+            changelog_text = changelog_text[:offset] + heading + changelog_text[offset:]
+        else:
+            changelog_text = changelog_text.rstrip("\n") + "\n\n" + heading
+        updated = changelog_versions(changelog_text)
+        if not updated or updated[0] != normalized:
+            raise ValueError("cannot insert a visible newest changelog release heading")
+        changelog.write_text(changelog_text)
     manifest.write_text(new_text)
-    if normalized in entries:
-        return  # idempotent: heading already present
-    day = date or _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%d")
-    heading = f"## [{normalized}] - {day}\n\n"
-    match = next((m for m in CHANGELOG_HEADING_RE.finditer(changelog_text)
-                  if m.group(1) in entries), None)
-    if match is None:
-        changelog_text = changelog_text.rstrip("\n") + "\n\n" + heading
-    else:
-        changelog_text = (
-            changelog_text[: match.start()] + heading + changelog_text[match.start():]
-        )
-    changelog.write_text(changelog_text)
 
 
 def _synchronized_version(manifest: Path, changelog: Path) -> str:

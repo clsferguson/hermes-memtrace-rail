@@ -58,6 +58,19 @@ Consequence for the dev channel: an unpinned installed plugin tracks `main` and 
 never accidentally select a dev prerelease; a dev checkout requires an explicit
 `--ref <40-char dev sha>` pin. Changes published only to `dev` do not alter the default-branch update surface.
 
+### Changelog heading contract
+
+Release entries use a top-level Markdown ATX H2 (`## [version]`, with up to
+three leading spaces permitted). Labels must use the exact channel version
+spelling above. A release-shaped label (a four-digit year with a version
+separator, a bare year, or a numeric version with at least two components)
+is rejected if malformed; numbered prose such as `## [3. Troubleshooting]`
+and fenced code examples are not releases. Use bracketed headings for
+releases, not Setext headings, nested blocks, or indented code. Both channels
+require the newest release to match the manifest, unique release labels,
+descending calendar slots, and descending dev sequence numbers within each
+slot even when a stable heading separates them.
+
 ### Collision-safe sequencing and month rollover
 
 `scripts/release_version.py resolve --month YYYY.MM` computes the next unused dev tag
@@ -108,8 +121,9 @@ published dev sequence. Tags are **never reused**:
   restore development metadata without rolling back product behavior.
 - **Dev branch:** revert the offending product change with a new commit; avoid
   rewriting published history. A dev rollback never changes stable `main`.
-- **Installed plugin:** unaffected unless pinned with `--ref`; an unpinned install
-  only ever follows `main`.
+- **Installed plugin:** publication alone does not change an existing install.
+  An unpinned install receives the stable rollback on its next update from
+  `main`; a pinned install stays at its selected SHA until explicitly reinstalled.
 
 ### Verification coverage
 

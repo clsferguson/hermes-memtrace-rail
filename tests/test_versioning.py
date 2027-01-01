@@ -14,19 +14,22 @@ static ``FIRST_RELEASE`` fixture instead.
 The guards are channel-aware: the live manifest is either a stable ``YYYY.MM.NN``
 release or a normalized PEP 440 dev prerelease (``YYYY.MM.N.devN``, stamped by
 ``scripts/release_version.py`` on the dev branch); a dev prerelease directly above
-the stable release of the same slot sorts below it under PEP 440, the one
-documented boundary exception to strict version descent.
+the stable release of the same slot sorts below it under PEP 440. Stable
+entries within a slot do not reset the descending dev sequence.
 """
 
 from __future__ import annotations
 
-from itertools import pairwise
 from pathlib import Path
 
 import pytest
 import yaml
 
-from scripts.release_version import CALVER_RE, changelog_versions
+from scripts.release_version import (
+    CALVER_RE,
+    changelog_versions,
+    validate_changelog_order,
+)
 from scripts.release_version import DEV_VERSION_RE as DEV_RELEASE_RE
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -66,8 +69,8 @@ def _guards_hold(manifest: str, changelog: list[str]) -> None:
     normalized PEP 440 dev prerelease (``YYYY.MM.N.devN``). The changelog is
     chronological (newest first); a dev prerelease directly above the stable
     release of the SAME slot sorts below it under PEP 440 (``2026.12.0.dev1`` <
-    ``2026.12.00``) — the one documented boundary exception to strict version
-    descent. Any other inversion is a failure.
+    ``2026.12.00``). Slots still descend, dev ordinals descend within each
+    slot, and release labels are unique.
     """
     assert (
         CALVER_RE.match(manifest) or DEV_RELEASE_RE.match(manifest)
@@ -76,15 +79,7 @@ def _guards_hold(manifest: str, changelog: list[str]) -> None:
     assert changelog[0] == manifest, (
         f"CHANGELOG.md newest entry {changelog[0]!r} != manifest {manifest!r}"
     )
-    Version = _version_cls()
-    for newer, older in pairwise(changelog):
-        nv, ov = Version(newer), Version(older)
-        if nv > ov:
-            continue
-        assert (nv < ov and nv.release == ov.release
-                and nv.is_devrelease and not ov.is_prerelease), (
-            f"{newer} does not sort above {older}"
-        )
+    validate_changelog_order(changelog)
 
 
 def test_manifest_version_is_calver():
@@ -156,5 +151,5 @@ def test_plugin_yaml_is_the_only_version_surface():
     ("2026.12.0.dev4", "2026.12.0.dev4"),
 ])
 def test_reversed_or_duplicate_dev_order_is_rejected(newest, older):
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError):
         _guards_hold(newest, [newest, older])
