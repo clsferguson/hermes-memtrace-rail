@@ -26,12 +26,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from scripts.release_version import (
-    CALVER_RE,
-    CHANGELOG_HEADING_RE as CHANGELOG_ENTRY_RE,
-    DEV_VERSION_RE as DEV_RELEASE_RE,
-)
-
+from scripts.release_version import CALVER_RE
+from scripts.release_version import CHANGELOG_HEADING_RE as CHANGELOG_ENTRY_RE
+from scripts.release_version import DEV_VERSION_RE as DEV_RELEASE_RE
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
