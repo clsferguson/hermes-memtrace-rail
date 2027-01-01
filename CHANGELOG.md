@@ -11,6 +11,32 @@ below must always equal it; `tests/test_versioning.py` enforces that, the
 CalVer shape, and monotonic ordering under the same PEP 440 comparator the
 installed Hermes runtime uses for plugin update checks.
 
+## [2027.01.00] - 2027-01-01
+
+First published stable CalVer release, integrating the reviewed development
+line and the January release corrections.
+
+### Fixed
+
+- Match the modern native-search host call shape by binding all three
+  arguments before using a read-only workspace proof; unsupported or ambiguous
+  host shapes abstain without contacting the router or writing lifecycle state.
+- Preserve accurate native query argument roles, local backend eligibility,
+  effective-workspace anchoring, and existing fail-open behavior.
+- Use normalized PEP 440 development metadata while retaining padded human
+  release tags. January–September rollover and stable-to-dev transitions now
+  use the same version validation rules.
+- Make release-history tests independent of future prerelease numbering, and
+  align the stable CI dependencies and hook entry point with hosted CI.
+
+### Maintenance
+
+- Separate workspace resolution from hook orchestration.
+- Clarify installation, architecture, channel behavior, versioning and rollback
+  documentation.
+- Keep published tags immutable; unpinned Hermes installations still track
+  the default branch, not development prereleases.
+
 ## [2027.1.0.dev1] - 2027-01-01
 
 ## [2026.12.0.dev3] - 2026-12-30
@@ -34,7 +60,7 @@ normalized PEP 440 version `2026.12.0.dev1`).
 
 ## [2026.12.00] - 2026-12-28
 
-First CalVer release. Opt-in Memtrace Rail adapter for Hermes Agent.
+Initial CalVer development baseline. Opt-in Memtrace Rail adapter for Hermes Agent.
 
 - Forwards discovery commands (`rg`/`grep`/`find` and similar) to the
   documented `memtrace route --hook --host generic` router and blocks the raw
@@ -53,4 +79,3 @@ First CalVer release. Opt-in Memtrace Rail adapter for Hermes Agent.
 - CI: `ruff check .` and `pytest -q` on push to `main`.
 
 [2026.12.0.dev1]: https://github.com/clsferguson/hermes-memtrace-rail/releases/tag/v2026.12.00-dev.1
-[2026.12.00]: https://github.com/clsferguson/hermes-memtrace-rail/releases/tag/v2026.12.00
