@@ -1,0 +1,2 @@
+# Release tooling only; not a plugin runtime dependency.
+markdown-it-py==4.0.0

@@ -131,7 +131,8 @@ def test_actionlint_passes():
 
 def test_each_gate_recreates_and_checks_candidate(wf):
     for name in ("test", "build-smoke", "promote"):
-        step = wf["jobs"][name]["steps"][1]
+        step = next(step for step in wf["jobs"][name]["steps"]
+                    if step.get("name") == "Recreate and verify exact stamped candidate")
         assert step["env"]["CANDIDATE"] == "${{ needs.classify.outputs.candidate-sha }}"
         assert "prepare --version" in step["run"]
         assert 'test "${ACTUAL}" = "${CANDIDATE}"' in step["run"]
@@ -145,3 +146,13 @@ def test_dev_promotion_is_serialized_and_guards_branch_head(wf):
     assert "git ls-remote --exit-code origin refs/heads/dev" in promote
     assert "git push origin" in promote and "--force" not in promote
     assert "refs/heads/main" not in promote
+
+
+def test_release_parser_installed_before_candidate_commands(wf):
+    for name in ("classify", "test", "build-smoke", "promote"):
+        steps = wf["jobs"][name]["steps"]
+        install = next(i for i, step in enumerate(steps)
+                       if "-r requirements-release.txt" in step.get("run", ""))
+        prepare = next(i for i, step in enumerate(steps)
+                       if "release_version.py prepare" in step.get("run", ""))
+        assert install < prepare

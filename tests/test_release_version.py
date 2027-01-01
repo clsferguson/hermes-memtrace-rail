@@ -581,7 +581,7 @@ def test_code_examples_and_numbered_topics_are_not_releases(tmp_path, version, f
         f"## [{version}]\n"
         f"{fence}   \n\n"
     )
-    real = f"  ## [{version}] - 2026-12-28\n"
+    real = f"## [{version}] - 2026-12-28\n"
     changelog.write_text(example + real)
     assert rv.changelog_versions(changelog.read_text()) == [version]
     if rv.CALVER_RE.fullmatch(version):
@@ -625,3 +625,83 @@ def test_stamp_rejects_insertion_inside_unclosed_fence(tmp_path):
     with pytest.raises(ValueError, match="visible newest"):
         rv.stamp("v2027.01.00-dev.1", manifest, changelog)
     assert (manifest.read_text(), changelog.read_text()) == before
+
+
+# --- CommonMark block structure regression matrix (Vera #750) ---------------
+
+def _fixture_cli(root, *args):
+    import os
+
+    return subprocess.run(
+        [sys.executable, str(TOOL), *args], cwd=root,
+        env=dict(os.environ, COMMIT_SHA="a" * 40),
+        input="", capture_output=True, text=True, check=False,
+    )
+
+
+def _channel_commands(version):
+    lane = ("check-stable",) if rv.CALVER_RE.fullmatch(version) else ("plan",)
+    return [lane, ("auto-plan", "--refs-file", "refs", "--date", "2027-01-01")]
+
+
+@pytest.mark.parametrize("version", ["2027.01.01", "2027.1.1.dev2"])
+def test_comment_fence_markers_cannot_hide_malformed_release(tmp_path, version):
+    manifest, changelog = _fixture(tmp_path, version)
+    (tmp_path / "refs").write_text("")
+    changelog.write_text(
+        "<!--\n~~~\n-->\n\n## [2027.01.02.dev9]\n\n<!--\n~~~\n-->\n\n"
+        f"## [{version}]\n"
+    )
+    before = manifest.read_bytes(), changelog.read_bytes()
+    for command in [*_channel_commands(version), ("stamp", "--version", "v2027.01.02-dev.1")]:
+        result = _fixture_cli(tmp_path, *command)
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert "invalid changelog release heading" in result.stderr
+        assert (manifest.read_bytes(), changelog.read_bytes()) == before
+
+
+@pytest.mark.parametrize("version", ["2027.01.01", "2027.1.1.dev2"])
+@pytest.mark.parametrize("prefix", [
+    "<!--\n## [2027.01.02]\n-->\n\n",
+    "- Example\n\n  ~~~\n  demo\n    ~~~\n\n",
+    "~~~\ndemo\n~~~\u00a0\n## [2027.01.02.dev9]\n~~~\n\n",
+    "> ## [2027.01.02.dev9]\n\n- Example\n\n  ## [2027.01.02.dev9]\n\n",
+    ("<!--\n~~~\n-->\n\n- Example\n\n  ~~~\n  demo\n    ~~~\n\n"
+    "~~~\n~~~\u00a0\n## [2027.01.02.dev9]\n~~~\n\n"),
+    "Ordinary text with a Unicode separator\u2028still on one line.\n\n",
+])
+def test_root_heading_gate_and_stamp_use_actual_block_positions(tmp_path, version, prefix):
+    manifest, changelog = _fixture(tmp_path, version)
+    (tmp_path / "refs").write_text("")
+    real = f"## [{version}]\n"
+    changelog.write_text(prefix + real)
+    for command in _channel_commands(version):
+        result = _fixture_cli(tmp_path, *command)
+        assert result.returncode == 0, result.stdout + result.stderr
+    target = "v2027.01.02-dev.1"
+    result = _fixture_cli(tmp_path, "stamp", "--version", target)
+    assert result.returncode == 0, result.stderr
+    stamped = changelog.read_text()
+    assert stamped.startswith(prefix + "## [2027.1.2.dev1] - ")
+    assert stamped.endswith(real)
+    assert rv.changelog_versions(stamped) == ["2027.1.2.dev1", version]
+    assert _fixture_cli(tmp_path, "plan").returncode == 0
+    before = manifest.read_bytes(), changelog.read_bytes()
+    assert _fixture_cli(tmp_path, "stamp", "--version", target).returncode == 0
+    assert (manifest.read_bytes(), changelog.read_bytes()) == before
+
+
+@pytest.mark.parametrize("prefix", ["<!--\n", "~~~markdown\n", "<script>\n"])
+def test_stamp_rejects_invisible_append_without_mutating_files(tmp_path, prefix):
+    manifest, changelog = _fixture(tmp_path)
+    changelog.write_text(prefix + "## [2026.12.00]\n")
+    before = manifest.read_bytes(), changelog.read_bytes()
+    result = _fixture_cli(tmp_path, "stamp", "--version", "v2027.01.00-dev.1")
+    assert result.returncode == 2
+    assert "visible newest" in result.stderr
+    assert (manifest.read_bytes(), changelog.read_bytes()) == before
+
+
+def test_commonmark_source_offsets_accept_crlf_and_cr():
+    text = "<!--\r\n~~~\r\n-->\r\n\r  ## [2027.01.01]\r"
+    assert rv._release_headings(text) == [(text.index("  ##"), "2027.01.01")]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CalVer development-channel version tool for the Rail dev release workflow (stdlib only).
+"""CalVer development-channel version tool for the Rail dev release workflow (CommonMark-aware).
 
 The repository publishes two channels (docs/release-channels.md):
 
@@ -55,6 +55,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from markdown_it import MarkdownIt
+
 # Padded tags/stable versions, normalized (unpadded) development metadata.
 PADDED_MONTH = r"(?:0[1-9]|1[0-2])"
 NORMALIZED_MONTH = r"(?:[1-9]|1[0-2])"
@@ -64,10 +66,9 @@ DEV_TAG_RE = re.compile(rf"^v(?P<year>\d{{4}})\.(?P<month>{PADDED_MONTH})\.(?P<n
 DEV_VERSION_RE = re.compile(rf"^{DEV_PATTERN}$")
 CALVER_RE = re.compile(rf"^{STABLE_PATTERN}$")
 # Supported release headings are top-level Markdown ATX H2s with a bracketed
-# version label. Up to three leading spaces are allowed; fenced examples and
-# ordinary topic headings are ignored. Validation and insertion share offsets.
+# version label. CommonMark determines block type and nesting; raw source
+# determines the version spelling. Validation and insertion share offsets.
 CHANGELOG_HEADING_RE = re.compile(r"^ {0,3}##[ \t]+\[([^\]\r\n]*)(\]|$)")
-FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 VERSION_LIKE_RE = re.compile(
     r"^[ \t]*[vV]?(?:[0-9]{4}(?:[ \t]*$|[ \t]*[.\-_/](?:[^ \t]|[ \t]+[0-9]|$))"
     r"|[0-9]+[.\-_/][0-9])"
@@ -75,27 +76,24 @@ VERSION_LIKE_RE = re.compile(
 
 
 def _release_headings(text: str) -> list[tuple[int, str]]:
-    """Find release positions outside fenced code, rejecting invalid labels."""
+    """Find actual root ATX H2 positions using CommonMark source maps."""
     entries = []
-    fence = ""
-    offset = 0
-    for line in text.splitlines(keepends=True):
-        content = line.rstrip("\r\n")
-        marker = FENCE_RE.match(content)
-        if fence:
-            if (marker and marker[1][0] == fence[0]
-                    and len(marker[1]) >= len(fence) and not marker[2].strip()):
-                fence = ""
-        elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
-            fence = marker[1]
-        else:
-            match = CHANGELOG_HEADING_RE.match(content)
-            if match and VERSION_LIKE_RE.match(match[1]):
-                label = match[1]
-                if not match[2] or not (CALVER_RE.fullmatch(label) or DEV_VERSION_RE.fullmatch(label)):
-                    raise ValueError(f"invalid changelog release heading: {label!r}")
-                entries.append((offset, label))
-        offset += len(line)
+    # CommonMark normalizes CRLF and CR, but not other Unicode line separators.
+    # Map its line numbers back to offsets in the original source.
+    offsets = [0, *(match.end() for match in re.finditer(r"\r\n?|\n", text))]
+    for token in MarkdownIt("commonmark").parse(text):
+        if (token.type != "heading_open" or token.tag != "h2"
+                or token.level != 0 or token.markup != "##"):
+            continue
+        line = token.map[0]
+        offset = offsets[line]
+        end = offsets[line + 1] if line + 1 < len(offsets) else len(text)
+        match = CHANGELOG_HEADING_RE.match(text[offset:end].rstrip("\r\n"))
+        if match and VERSION_LIKE_RE.match(match[1]):
+            label = match[1]
+            if not match[2] or not (CALVER_RE.fullmatch(label) or DEV_VERSION_RE.fullmatch(label)):
+                raise ValueError(f"invalid changelog release heading: {label!r}")
+            entries.append((offset, label))
     return entries
 
 
@@ -267,7 +265,7 @@ def stamp(version: str, manifest: Path, changelog: Path, *, date: str | None = N
         else:
             changelog_text = changelog_text.rstrip("\n") + "\n\n" + heading
         updated = changelog_versions(changelog_text)
-        if not updated or updated[0] != normalized:
+        if updated != [normalized, *entries]:
             raise ValueError("cannot insert a visible newest changelog release heading")
         changelog.write_text(changelog_text)
     manifest.write_text(new_text)

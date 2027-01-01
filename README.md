@@ -285,7 +285,7 @@ unproven, native search proceeds without a synthetic result.
 ## Tests
 
 ```bash
-pip install pytest ruff pyyaml packaging
+pip install pytest ruff pyyaml packaging -r requirements-release.txt
 # Install ripgrep (rg) using your OS package manager for native search tests.
 ruff check .
 pytest -q
@@ -384,7 +384,7 @@ prereleases without touching stable `main` semantics — full contract in
   update checks — so a dev prerelease can never be selected accidentally; a dev
   checkout requires an explicit `--ref <40-char sha>` pin.
 - Tooling: `python3 scripts/release_version.py resolve|stamp|plan|auto-plan|prepare|validate|normalize`
-  (offline, stdlib only; tested by `tests/test_release_version.py`).
+  (offline after installing `requirements-release.txt`; tested by `tests/test_release_version.py`).
 
 ## License
 

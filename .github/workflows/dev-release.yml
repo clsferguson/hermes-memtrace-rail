@@ -61,6 +61,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Install release parser
+        run: python -m pip install -r requirements-release.txt
       - name: Select version and prepare exact dev candidate
         id: classify
         env:
@@ -93,6 +98,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Install release parser
+        run: python -m pip install -r requirements-release.txt
       - name: Recreate and verify exact stamped candidate
         env:
           VERSION: ${{ needs.classify.outputs.normalized }}
@@ -102,9 +112,6 @@ jobs:
           set -euo pipefail
           ACTUAL="$(python3 scripts/release_version.py prepare --version "${VERSION}" --date "${STAMP_DATE}")"
           test "${ACTUAL}" = "${CANDIDATE}"
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: "3.12"
       - name: Install test tools
         run: |
           python -m pip install --upgrade pip
@@ -129,6 +136,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Install release parser
+        run: python -m pip install -r requirements-release.txt
       - name: Recreate and verify exact stamped candidate
         env:
           VERSION: ${{ needs.classify.outputs.normalized }}
@@ -138,9 +150,6 @@ jobs:
           set -euo pipefail
           ACTUAL="$(python3 scripts/release_version.py prepare --version "${VERSION}" --date "${STAMP_DATE}")"
           test "${ACTUAL}" = "${CANDIDATE}"
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: "3.12"
       - name: Install smoke dependencies
         run: |
           python -m pip install --upgrade pip
@@ -219,6 +228,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: true
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Install release parser
+        run: python -m pip install -r requirements-release.txt
       - name: Recreate and verify exact stamped candidate
         env:
           VERSION: ${{ needs.classify.outputs.normalized }}

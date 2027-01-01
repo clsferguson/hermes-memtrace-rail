@@ -65,8 +65,13 @@ three leading spaces permitted). Labels must use the exact channel version
 spelling above. A release-shaped label (a four-digit year with a version
 separator, a bare year, or a numeric version with at least two components)
 is rejected if malformed; numbered prose such as `## [3. Troubleshooting]`
-and fenced code examples are not releases. Use bracketed headings for
-releases, not Setext headings, nested blocks, or indented code. Both channels
+and fenced code examples are not releases. The pinned CommonMark parser in
+`requirements-release.txt` determines actual root ATX H2 blocks and source
+positions, including HTML comments and list/quote containers; raw labels
+are then validated without Markdown rewriting. Use bracketed headings for
+releases, not Setext headings, nested blocks, or indented code. Stamping
+re-parses the proposed document before writing either metadata file and
+requires the new visible release followed by the unchanged prior history. Both channels
 require the newest release to match the manifest, unique release labels,
 descending calendar slots, and descending dev sequence numbers within each
 slot even when a stable heading separates them.
