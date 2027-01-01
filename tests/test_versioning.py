@@ -20,22 +20,20 @@ documented boundary exception to strict version descent.
 
 from __future__ import annotations
 
-import re
 from itertools import pairwise
 from pathlib import Path
 
 import pytest
 import yaml
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-
-# YYYY.MM.NN — zero-padded month, two-digit per-month serial starting at 00.
-CALVER_RE = re.compile(r"^\d{4}\.(0[1-9]|1[0-2])\.\d{2}$")
-# Normalized PEP 440 dev prerelease (dev channel): YYYY.MM.N.devN, no leading zeros.
-DEV_RELEASE_RE = re.compile(r"^\d{4}\.(0[1-9]|1[0-2])\.\d+\.dev\d+$")
-CHANGELOG_ENTRY_RE = re.compile(
-    r"^## \[(\d{4}\.(?:0[1-9]|1[0-2])\.\d+(?:\.dev\d+)?)\]", re.MULTILINE
+from scripts.release_version import (
+    CALVER_RE,
+    CHANGELOG_HEADING_RE as CHANGELOG_ENTRY_RE,
+    DEV_VERSION_RE as DEV_RELEASE_RE,
 )
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 #: The first released serial, kept as a static fixture so the live manifest can
 #: move to the next valid bump without breaking a spelling pin.
@@ -137,7 +135,7 @@ def test_dev_prerelease_channel_boundary_ordering():
     assert Version("2026.12.0.dev1").release == Version("2026.12.00").release
     # The next stable serial outranks every dev prerelease of earlier slots.
     assert Version("2026.12.01") > Version("2026.12.0.dev1")
-    assert Version("2026.13.00") > Version("2026.12.0.dev99")
+    assert Version("2027.01.00") > Version("2026.12.0.dev99")
     # The padded human-facing tag form normalizes identically to the manifest form.
     assert Version("2026.12.00-dev.1") == Version("2026.12.0.dev1")
 
@@ -145,6 +143,7 @@ def test_dev_prerelease_channel_boundary_ordering():
 def test_dev_bump_is_accepted_by_guards():
     """A simulated dev bump keeps every guard green (channel boundary documented)."""
     _guards_hold("2026.12.0.dev2", ["2026.12.0.dev2", FIRST_RELEASE])
+    _guards_hold("2027.1.0.dev1", ["2027.1.0.dev1", "2026.12.0.dev2", FIRST_RELEASE])
     # And the following stable promotion outranks it:
     Version = _version_cls()
     assert Version(FIRST_RELEASE) > Version("2026.12.0.dev2")

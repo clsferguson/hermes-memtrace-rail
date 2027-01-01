@@ -147,3 +147,26 @@ def test_privacy_logs_carry_no_source_bodies(fake_router, caplog, local_backend)
     logged = caplog.text
     assert "SECRET_SOURCE_MARKER" not in logged
     assert "rg foo" not in logged
+
+
+def test_modern_lookup_requires_exactly_three_bindable_arguments():
+    from memtrace_rail.workspace import _eligibility_surface, _lookup_shape_supported
+
+    def old(key, fallback):
+        pass
+
+    def modern(key, fallback, backends, *, optional=None):
+        pass
+
+    def extra_positional(key, fallback, backends, required):
+        pass
+
+    def extra_keyword(key, fallback, backends, *, required):
+        pass
+
+    assert not _eligibility_surface(None, None, old)
+    for lookup in (modern, extra_positional, extra_keyword):
+        assert _eligibility_surface(None, None, lookup)
+    assert _lookup_shape_supported(modern)
+    for lookup in (old, extra_positional, extra_keyword):
+        assert not _lookup_shape_supported(lookup)

@@ -299,14 +299,16 @@ def _next_dev_tag(entries: list[str]) -> str:
     unused slot for the newest entry's month, exactly as the release tool's
     own collision-safe resolve() would pick it (Vera t_274436f3 finding 3:
     a hardcoded stamp collides once a later release occupies it)."""
-    month = ".".join(entries[0].split(".")[:2])
+    year, month = entries[0].split(".")[:2]
+    month = f"{year}.{int(month):02d}"
     return rv.resolve(month, _history_tags(entries))
 
 
 def _next_stable_tag(entries: list[str]) -> str:
     """A stable version guaranteed absent from the copied history: the first
     unoccupied NN slot of the newest entry's month."""
-    month = ".".join(entries[0].split(".")[:2])
+    year, month = entries[0].split(".")[:2]
+    month = f"{year}.{int(month):02d}"
     occupied = {e for e in entries if rv.CALVER_RE.fullmatch(e)}
     for nn in range(100):
         candidate = f"{month}.{nn:02d}"
@@ -336,14 +338,15 @@ def test_copied_tree_dev_bump_passes_the_live_guard(tmp_path):
     assert _live_version_guard(manifest, changelog.read_text()) == "dev"
 
 
-def test_copied_tree_dev_bump_control_hardcoded_history_rejected(tmp_path):
+def test_dev_bump_control_hardcoded_history_rejected(tmp_path):
     # Finding-3 mechanism control (Vera's next-release reproducer): with the
     # copied history advanced one further (a valid dev.4 stamp on top), the
     # OLD hardcoded re-stamp of dev.3 leaves the historical heading in place
     # and moves the manifest backwards -- the strict guard rejects the
     # mismatch. The derived next-unused version is absent from the advanced
     # history, changes both surfaces, and passes the guard.
-    manifest, changelog = _copy_tree(tmp_path)
+    manifest, changelog = _fixture(tmp_path)
+    rv.stamp("v2026.12.00-dev.3", manifest, changelog, date="2026-12-30")
     rv.stamp("v2026.12.00-dev.4", manifest, changelog, date="2026-12-31")
     entries = rv.CHANGELOG_HEADING_RE.findall(changelog.read_text())
     assert entries[0] == "2026.12.0.dev4"
@@ -478,3 +481,29 @@ def test_prepare_candidate_reproducible_across_checkouts(tmp_path):
     ]
     assert rv.prepare_candidate("2026.12.0.dev3", "2026-12-30", first) == a
     assert git(first, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("tag", ["v2027.01.00-dev.1", "v2027.09.01-dev.5", "v2027.10.00-dev.1"])
+def test_rollover_stamp_plan_and_live_guard(tmp_path, tag):
+    manifest, changelog = _fixture(tmp_path)
+    rv.stamp(tag, manifest, changelog, date="2027-01-01")
+    fields = rv.plan(manifest, changelog, [], "a" * 40)
+    assert fields["tag"] == tag
+    assert _live_version_guard(manifest, changelog.read_text()) == "dev"
+    assert _next_dev_tag(rv.CHANGELOG_HEADING_RE.findall(changelog.read_text()))
+    assert _next_stable_tag(rv.CHANGELOG_HEADING_RE.findall(changelog.read_text()))
+
+
+def test_auto_plan_can_start_from_stable_metadata(tmp_path):
+    manifest, changelog = _fixture(tmp_path)
+    assert rv.automatic_tag(
+        manifest, changelog, {"v2026.12.00": "a" * 40}, "a" * 40, "2026-12-31",
+    ) == "v2026.12.01-dev.1"
+
+
+@pytest.mark.parametrize("tag", ["v2027.00.00-dev.1", "v2027.13.00-dev.1"])
+def test_invalid_calendar_month_rejected(tag):
+    with pytest.raises(ValueError):
+        rv.normalize(tag)
+    with pytest.raises(ValueError):
+        rv.resolve(tag[1:8], [])

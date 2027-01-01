@@ -269,10 +269,24 @@ points at a specific daemon.
   the router result travels only in the block directive delivered to the
   model, never in logs).
 
+## Adapter architecture
+
+- `plugin_hooks.py` orchestrates the in-process hook.
+- `workspace.py` resolves the effective Hermes workspace without changing
+  host lifecycle state; `backend.py` establishes local backend eligibility.
+- `pregate.py` selects representable discovery commands, `route_client.py`
+  invokes the Memtrace CLI, and `translate.py` converts the response.
+- `shell_hook.py` exposes the more conservative config-only hook.
+
+The plugin never assumes a native search workspace solely from the worker's
+process directory. When host compatibility or the effective workspace is
+unproven, native search proceeds without a synthetic result.
+
 ## Tests
 
 ```bash
-pip install pytest ruff pyyaml ruamel.yaml
+pip install pytest ruff pyyaml packaging
+# Install ripgrep (rg) using your OS package manager for native search tests.
 ruff check .
 pytest -q
 ```
@@ -293,7 +307,7 @@ structural layout checks in `tests/test_packaging.py` run everywhere.
 ## Release and versioning (CalVer)
 
 - Scheme: `YYYY.MM.NN` — release year, zero-padded month, and a per-month
-  serial starting at `00` that increments (`01`, …). First release: `2026.12.00`.
+  serial starting at `00` that increments (`01`, …). Stable versions retain this padded spelling; development versions use normalized PEP 440.
 - Single source of truth: `plugin.yaml`'s `version`. The newest
   `## [version]` entry in `CHANGELOG.md` must equal it.
   `tests/test_versioning.py` (run by CI on push to `main`) enforces the CalVer
@@ -302,8 +316,7 @@ structural layout checks in `tests/test_packaging.py` run everywhere.
 - Normalization note: PEP 440 renders `2026.12.00` as `2026.12.0` and treats it
   as equal to `2026.12`; ordering is unaffected (`2026.12.01` > `2026.12.00`).
   Hermes reads the manifest version verbatim for display, so the release tag and
-  changelog keep the requested `2026.12.00` spelling — no normalization is
-  required anywhere.
+  changelog keep the requested `2026.12.00` spelling — normalization is only required for the development metadata.
 - Tags: immutable `v<version>` (for example `v2026.12.00`), created only after
   review passes, never moved or reused.
 
@@ -326,14 +339,14 @@ cadence, so none is declared here; native tracked `main` stays the update path.
 
 ### Release checklist
 
-1. Pass the three review stages against the exact candidate SHA (Quinn primary
-   → Quinn adversarial → Vera final), then obtain separate release approval
-   BEFORE moving tracked `main` (the update surface); no tag before approval.
+1. Review the exact candidate and obtain release approval before moving
+   tracked `main` (the default installation/update surface).
 2. Bump `plugin.yaml` `version` to the next `YYYY.MM.NN` and add the matching
    `CHANGELOG.md` entry.
 3. `ruff check .` and `pytest -q` green.
 4. `git tag -a v<version>` at the released commit; push the branch and the tag.
-5. Confirm `hermes plugins check-updates` reports the install up to date.
+5. Confirm hosted CI passes and publish the GitHub release at that tag.
+   Installed copies update separately; publication does not verify deployment.
 6. Rollback: `git revert <release commit>` on `main` (immutable tags mean a
    reverted release ships again as the next serial), or pin an existing install
    back with `hermes plugins install <url> --force --ref <40-char sha>`.
@@ -350,8 +363,8 @@ prereleases without touching stable `main` semantics — full contract in
 - Dev releases are tagged `vYYYY.MM.NN-dev.N` (padded human-facing form) and
   stamp `plugin.yaml` with the normalized PEP 440 version (`v2026.12.00-dev.1`
   → `2026.12.0.dev1`). `tests/test_versioning.py` guards both channels; stable
-  `main` metadata stays `0.1.0` until a separately approved CalVer stable
-  promotion.
+  `main` metadata uses padded `YYYY.MM.NN`. January–September development
+  metadata has an unpadded month (e.g. `2027.1.0.dev1`).
 - `.github/workflows/dev-release.yml` (push to `dev`, or a manual dispatch that
   must name `dev` exactly) gates classify → test → build-smoke → promote: the
   workflow automatically selects the next CalVer dev version and stamps the manifest

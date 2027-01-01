@@ -1788,7 +1788,8 @@ def test_reaper_phase0_overlap_retains_busy_env_under_the_proof(
 @pytest.mark.parametrize("fault", ["cached_missing", "lock_missing", "admit_missing",
                                    "cached_raises", "hosted_raises",
                                    "planned_missing", "planned_noncallable", "planned_raises",
-                                   "lookup_two_positional", "lookup_unreadable_signature"])
+                                   "lookup_two_positional", "lookup_required_positional",
+                                   "lookup_required_keyword", "lookup_unreadable_signature"])
 def test_modern_shape_with_unreadable_primitives_abstains_without_fallthrough(
     tmp_path, monkeypatch, isolated_core, fake_router, opt_in, fault
 ):
@@ -1846,6 +1847,14 @@ def test_modern_shape_with_unreadable_primitives_abstains_without_fallthrough(
             def _two_pos(key, fallback):
                 lookup_calls.append((key, fallback))
             monkeypatch.setattr(terminal_tool, "_lookup_active_env", _two_pos)
+        elif fault == "lookup_required_positional":
+            def _four_pos(key, fallback, backends, required):
+                lookup_calls.append((key, fallback, backends, required))
+            monkeypatch.setattr(terminal_tool, "_lookup_active_env", _four_pos)
+        elif fault == "lookup_required_keyword":
+            def _required_kw(key, fallback, backends, *, required):
+                lookup_calls.append((key, fallback, backends, required))
+            monkeypatch.setattr(terminal_tool, "_lookup_active_env", _required_kw)
         else:  # lookup_unreadable_signature
             class _OpaqueTwoPos:
                 # Unreadable signature shape: inspect.signature raises TypeError

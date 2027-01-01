@@ -83,4 +83,4 @@ def test_no_memtrace_source_is_bundled():
     # Only the adapter package ships; no vendored memtrace code.
     py_files = sorted(p.name for p in (REPO_ROOT / "memtrace_rail").glob("*.py"))
     assert py_files == ["__init__.py", "backend.py", "config.py", "plugin_hooks.py",
-                        "pregate.py", "route_client.py", "shell_hook.py", "translate.py"]
+                        "pregate.py", "route_client.py", "shell_hook.py", "translate.py", "workspace.py"]

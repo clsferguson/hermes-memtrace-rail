@@ -3,13 +3,12 @@
 
 The repository publishes two channels (docs/release-channels.md):
 
-* **stable** — ``main`` pushes only (``.github/workflows/ci.yml``). ``plugin.yaml``
-  stays truthfully at the existing ``0.x`` version (``0.1.0``) until a separately
-  approved CalVer stable promotion; this tool never rewrites it on ``main``.
+* **stable** — ``main`` pushes only (``.github/workflows/ci.yml``). Stable
+  metadata uses padded CalVer; this dev release tool never rewrites ``main``.
 * **dev** — the long-lived ``dev`` branch, created from the verified stable
   baseline. Each qualifying integration is stamped with a CalVer development
   prerelease tag ``vYYYY.MM.NN-dev.N`` (padded human-facing name) whose
-  normalized PEP 440 form (e.g. ``2026.12.0.dev1``) is the ``plugin.yaml``
+  normalized PEP 440 form (e.g. ``2027.1.0.dev1``) is the ``plugin.yaml``
   version carried by the source artifact and the GitHub prerelease metadata.
 
 ``plugin.yaml``'s ``version`` is the single source of truth (enforced by
@@ -56,15 +55,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-#: CalVer development prerelease tag: vYYYY.MM.NN-dev.N (padded NN, dev sequence).
-DEV_TAG_RE = re.compile(r"^v(?P<year>\d{4})\.(?P<month>\d{2})\.(?P<nn>\d{2})-dev\.(?P<n>\d+)$")
-#: Normalized PEP 440 development prerelease: N(.N)*.devN (no leading zeros).
-DEV_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*\.dev\d+$")
-#: A CalVer release version (stable channel), YYYY.MM.NN.
-CALVER_RE = re.compile(r"^\d{4}\.(0[1-9]|1[0-2])\.\d{2}$")
-#: Changelog entry heading: stable (``YYYY.MM.NN``) or normalized dev release
-#: (``YYYY.MM.N.devN``) version.
-CHANGELOG_HEADING_RE = re.compile(r"^## \[(\d{4}\.(?:0[1-9]|1[0-2])\.\d+(?:\.dev\d+)?)\]", re.MULTILINE)
+# Padded tags/stable versions, normalized (unpadded) development metadata.
+PADDED_MONTH = r"(?:0[1-9]|1[0-2])"
+NORMALIZED_MONTH = r"(?:[1-9]|1[0-2])"
+STABLE_PATTERN = rf"\d{{4}}\.{PADDED_MONTH}\.\d{{2}}"
+DEV_PATTERN = rf"\d{{4}}\.{NORMALIZED_MONTH}\.(?:0|[1-9]\d?)\.dev(?:0|[1-9]\d*)"
+DEV_TAG_RE = re.compile(rf"^v(?P<year>\d{{4}})\.(?P<month>{PADDED_MONTH})\.(?P<nn>\d{{2}})-dev\.(?P<n>\d+)$")
+DEV_VERSION_RE = re.compile(rf"^{DEV_PATTERN}$")
+CALVER_RE = re.compile(rf"^{STABLE_PATTERN}$")
+CHANGELOG_HEADING_RE = re.compile(rf"^## \[({STABLE_PATTERN}|{DEV_PATTERN})\]", re.MULTILINE)
 
 
 def normalize(value: str) -> str:
@@ -115,7 +114,7 @@ def resolve(month: str | None = None, tags: list[str] | None = None) -> str:
     taken (defensive).
     """
     month = month or _dt.datetime.now(_dt.UTC).strftime("%Y.%m")
-    if not re.fullmatch(r"\d{4}\.\d{2}", month):
+    if not re.fullmatch(rf"\d{{4}}\.{PADDED_MONTH}", month):
         raise ValueError(f"month must be YYYY.MM: {month!r}")
     existing = {t.strip() for t in (tags or []) if t.strip()}
     for nn in range(100):  # NN slots 00..99 within the month
@@ -203,6 +202,17 @@ def stamp(version: str, manifest: Path, changelog: Path, *, date: str | None = N
     changelog.write_text(changelog_text)
 
 
+def _synchronized_version(manifest: Path, changelog: Path) -> str:
+    """Validate the exact manifest and newest heading on either channel."""
+    version = _read_manifest_version(manifest)
+    if not (CALVER_RE.fullmatch(version) or DEV_VERSION_RE.fullmatch(version)):
+        raise ValueError(f"invalid release metadata: {version!r}")
+    entries = CHANGELOG_HEADING_RE.findall(changelog.read_text())
+    if not entries or entries[0] != version:
+        raise ValueError(f"version drift: manifest {version!r}, newest changelog entry {entries[0] if entries else None!r}")
+    return version
+
+
 def plan(manifest: Path, changelog: Path, tags: list[str], sha: str) -> dict[str, str]:
     """Derive the dev release plan from the committed version metadata.
 
@@ -213,16 +223,9 @@ def plan(manifest: Path, changelog: Path, tags: list[str], sha: str) -> dict[str
     ``stable=false``, ``channel=dev``, ``candidate_tag=sha-<12>``,
     ``tag_exists=true|false``. Raises ``ValueError`` on any validation failure.
     """
-    manifest_version = _read_manifest_version(manifest)
-    normalized = normalize(manifest_version)
-    entries = CHANGELOG_HEADING_RE.findall(changelog.read_text())
-    if not entries:
-        raise ValueError(f"{changelog!s}: no version entries found")
-    if entries[0] != normalized:
-        raise ValueError(
-            f"version drift: manifest {manifest_version!r} normalizes to {normalized!r}, "
-            f"CHANGELOG newest entry is {entries[0]!r}"
-        )
+    normalized = _synchronized_version(manifest, changelog)
+    if not DEV_VERSION_RE.fullmatch(normalized):
+        raise ValueError(f"not a development version: {normalized!r}")
     tag = tag_from_version(normalized)
     if not re.fullmatch(r"[0-9a-f]{7,40}", (sha or "").strip()):
         raise ValueError(f"COMMIT_SHA is not a hex git sha: {sha!r}")
@@ -241,9 +244,13 @@ def automatic_tag(
     manifest: Path, changelog: Path, refs: dict[str, str], sha: str, date: str
 ) -> str:
     """Keep an exact existing release on retry; otherwise pick the next free version."""
-    current = plan(manifest, changelog, list(refs), sha)["tag"]
-    if refs.get(current) == sha:
-        return current
+    if not re.fullmatch(r"[0-9a-f]{7,40}", (sha or "").strip()):
+        raise ValueError(f"COMMIT_SHA is not a hex git sha: {sha!r}")
+    current = _synchronized_version(manifest, changelog)
+    if DEV_VERSION_RE.fullmatch(current):
+        tag = tag_from_version(current)
+        if refs.get(tag) == sha:
+            return tag
     return resolve(date[:7].replace("-", "."), list(refs))
 
 
@@ -274,7 +281,7 @@ def prepare_candidate(version: str, date: str, root: Path) -> str:
         raise ValueError("release candidate checkout is not clean")
     manifest, changelog = root / "plugin.yaml", root / "CHANGELOG.md"
     normalized = normalize(version)
-    current = plan(manifest, changelog, [], base)["normalized"]
+    current = _synchronized_version(manifest, changelog)
     if current == normalized:
         return base
     stamp(normalized, manifest, changelog, date=date)
