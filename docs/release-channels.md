@@ -8,7 +8,7 @@ publication semantics or production.
 ## Stable channel
 
 - **Source of truth:** `main` pushes only (`.github/workflows/ci.yml`: `ruff check .` +
-  `pytest -q`). No tag trigger, no pull_request trigger.
+  `pytest -q` plus `python scripts/release_version.py check-stable`). No tag trigger, no pull_request trigger.
 - **Package metadata:** stable releases use padded CalVer `YYYY.MM.NN` in
   `plugin.yaml`, the newest changelog heading and the Git tag. The dev workflow
   never changes `main` or rewrites an existing tag.
@@ -25,14 +25,14 @@ publication semantics or production.
   automatically merged to `dev` per task.
 - **Versioning:** CalVer `YYYY.MM.NN` with a padded human-facing tag. The first available
   target version begins at `2026.12.00` if unused. A dev prerelease is tagged
-  `vYYYY.MM.NN-dev.N` and its normalized PEP 440 Python version is `YYYY.MM.N.devN`
+  `vYYYY.MM.NN-dev.N` and its normalized PEP 440 Python version is `YYYY.M.N.devN` (normalized numeric components)
   (for example `v2026.12.00-dev.1` → `2026.12.0.dev1`), which is the `plugin.yaml`
   version stamped on the dev branch and carried in the prerelease metadata.
   `plugin.yaml` remains the single version surface (no `pyproject.toml`/`setup.py` is
   added); `CHANGELOG.md`'s newest entry must equal the stamped version
   (`tests/test_versioning.py` enforces both channels).
 - **Workflow:** `.github/workflows/dev-release.yml` — push to `dev` (plus an optional
-  manual dispatch that must name `dev` exactly). Owned-fork + exact-ref guarded
+  manual dispatch on the exact `dev` ref, with an empty or `dev` input). Owned-fork + exact-ref guarded
   (`clsferguson/hermes-memtrace-rail`), `permissions: {}` top-level with least-privilege
   per job, all actions SHA-pinned, `GITHUB_TOKEN` the only credential.
 - **Gate order:** `classify` (validate committed metadata, choose the next unused CalVer dev tag from remote tags, prepare an exact metadata-only candidate commit) →
@@ -99,8 +99,15 @@ published dev sequence. Tags are **never reused**:
 - **Tag/release:** never delete or move a published release tag. Correct the
   defect and publish a new sequenced version; a missing asset at the same exact
   tag can be repaired by retrying the workflow.
-- **Branch:** revert the offending change with a new commit; avoid rewriting
-  published history. Stable `main` is never affected by a dev rollback.
+- **Stable branch:** prepare a new commit on current `main` that restores
+  the intended product files from an explicitly verified known-good revision.
+  Preserve the changelog history and advance both stable metadata surfaces
+  to the next unused stable serial before running `check-stable`, lint and
+  tests. Review the actual product diff and obtain release approval before
+  moving `main`. Never revert only the metadata release commit: it may
+  restore development metadata without rolling back product behavior.
+- **Dev branch:** revert the offending product change with a new commit; avoid
+  rewriting published history. A dev rollback never changes stable `main`.
 - **Installed plugin:** unaffected unless pinned with `--ref`; an unpinned install
   only ever follows `main`.
 

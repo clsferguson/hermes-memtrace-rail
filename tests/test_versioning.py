@@ -26,8 +26,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from scripts.release_version import CALVER_RE
-from scripts.release_version import CHANGELOG_HEADING_RE as CHANGELOG_ENTRY_RE
+from scripts.release_version import CALVER_RE, changelog_versions
 from scripts.release_version import DEV_VERSION_RE as DEV_RELEASE_RE
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -49,7 +48,7 @@ def _manifest_version() -> str:
 
 
 def _changelog_versions() -> list[str]:
-    return CHANGELOG_ENTRY_RE.findall((REPO_ROOT / "CHANGELOG.md").read_text())
+    return changelog_versions((REPO_ROOT / "CHANGELOG.md").read_text())
 
 
 def _version_cls():
@@ -82,7 +81,8 @@ def _guards_hold(manifest: str, changelog: list[str]) -> None:
         nv, ov = Version(newer), Version(older)
         if nv > ov:
             continue
-        assert nv < ov and nv.release == ov.release, (
+        assert (nv < ov and nv.release == ov.release
+                and nv.is_devrelease and not ov.is_prerelease), (
             f"{newer} does not sort above {older}"
         )
 
@@ -150,3 +150,11 @@ def test_plugin_yaml_is_the_only_version_surface():
     for name in ("plugin.yml", "plugin.json", "pyproject.toml", "setup.py", "setup.cfg"):
         assert not (REPO_ROOT / name).exists(), f"{name} would be a second version surface"
     assert "__version__" not in (REPO_ROOT / "memtrace_rail" / "__init__.py").read_text()
+
+@pytest.mark.parametrize("newest,older", [
+    ("2026.12.0.dev3", "2026.12.0.dev4"),
+    ("2026.12.0.dev4", "2026.12.0.dev4"),
+])
+def test_reversed_or_duplicate_dev_order_is_rejected(newest, older):
+    with pytest.raises(AssertionError):
+        _guards_hold(newest, [newest, older])

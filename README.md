@@ -343,13 +343,20 @@ cadence, so none is declared here; native tracked `main` stays the update path.
    tracked `main` (the default installation/update surface).
 2. Bump `plugin.yaml` `version` to the next `YYYY.MM.NN` and add the matching
    `CHANGELOG.md` entry.
-3. `ruff check .` and `pytest -q` green.
+3. Run `python scripts/release_version.py check-stable`, `ruff check .` and
+   `pytest -q`; all must pass.
 4. `git tag -a v<version>` at the released commit; push the branch and the tag.
 5. Confirm hosted CI passes and publish the GitHub release at that tag.
    Installed copies update separately; publication does not verify deployment.
-6. Rollback: `git revert <release commit>` on `main` (immutable tags mean a
-   reverted release ships again as the next serial), or pin an existing install
-   back with `hermes plugins install <url> --force --ref <40-char sha>`.
+6. Rollback: prepare a new candidate from current `main` that restores the
+   intended product files from an explicitly verified known-good revision.
+   Retain the changelog history, choose the next unused stable CalVer serial,
+   and add a matching entry and manifest version. Inspect the restored product
+   diff and pass the stable-channel check and tests before approval to move
+   `main`. Reverting a metadata-only release commit is not a product rollback.
+   For an individual install, pin the known-good full SHA with
+   `hermes plugins install <url> --force --ref <40-char sha>`; this is a
+   separate installation action.
 
 ### Development prerelease channel (dev)
 
@@ -366,7 +373,7 @@ prereleases without touching stable `main` semantics — full contract in
   `main` metadata uses padded `YYYY.MM.NN`. January–September development
   metadata has an unpadded month (e.g. `2027.1.0.dev1`).
 - `.github/workflows/dev-release.yml` (push to `dev`, or a manual dispatch that
-  must name `dev` exactly) gates classify → test → build-smoke → promote: the
+  must run on the exact `dev` ref; the optional input accepts empty or `dev`) gates classify → test → build-smoke → promote: the
   workflow automatically selects the next CalVer dev version and stamps the manifest
   and changelog, the full suite tests that exact commit, and promotion fast-forwards
   dev and publishes the matching deterministic source artifact. Re-runs at the same

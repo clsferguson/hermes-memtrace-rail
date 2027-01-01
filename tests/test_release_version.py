@@ -239,7 +239,7 @@ def _live_version_guard(manifest: Path, changelog_text: str) -> str:
     stable -- CalVer shape and verbatim changelog synchronization.
     """
     version = rv._read_manifest_version(manifest)
-    entries = rv.CHANGELOG_HEADING_RE.findall(changelog_text)
+    entries = rv.changelog_versions(changelog_text)
     assert entries, "CHANGELOG.md must declare at least one entry"
     try:
         normalized = rv.normalize(version)
@@ -266,7 +266,7 @@ def test_live_manifest_version_matches_its_channel():
 
 def test_live_changelog_newest_entry_equals_manifest():
     version = rv._read_manifest_version(REPO_ROOT / "plugin.yaml")
-    entries = rv.CHANGELOG_HEADING_RE.findall((REPO_ROOT / "CHANGELOG.md").read_text())
+    entries = rv.changelog_versions((REPO_ROOT / "CHANGELOG.md").read_text())
     assert entries, "CHANGELOG.md must declare at least one entry"
     expected = version if not _is_dev_version(version) else rv.normalize(version)
     assert entries[0] == expected
@@ -328,7 +328,7 @@ def test_copied_tree_dev_bump_passes_the_live_guard(tmp_path):
     # t_274436f3 finding 3). Both surfaces must really change.
     manifest, changelog = _copy_tree(tmp_path)
     before_text = changelog.read_text()
-    entries = rv.CHANGELOG_HEADING_RE.findall(before_text)
+    entries = rv.changelog_versions(before_text)
     assert entries, "copied changelog must declare at least one entry"
     tag = _next_dev_tag(entries)
     assert tag not in _history_tags(entries)  # absent from the copied history
@@ -348,7 +348,7 @@ def test_dev_bump_control_hardcoded_history_rejected(tmp_path):
     manifest, changelog = _fixture(tmp_path)
     rv.stamp("v2026.12.00-dev.3", manifest, changelog, date="2026-12-30")
     rv.stamp("v2026.12.00-dev.4", manifest, changelog, date="2026-12-31")
-    entries = rv.CHANGELOG_HEADING_RE.findall(changelog.read_text())
+    entries = rv.changelog_versions(changelog.read_text())
     assert entries[0] == "2026.12.0.dev4"
     rv.stamp("v2026.12.00-dev.3", manifest, changelog, date="2026-12-30")
     assert rv._read_manifest_version(manifest) == "2026.12.0.dev3"
@@ -370,7 +370,7 @@ def test_copied_tree_stable_stamp_passes_the_live_guard(tmp_path):
     # finding 3) -- and both surfaces must really change.
     manifest, changelog = _copy_tree(tmp_path)
     before_text = changelog.read_text()
-    entries = rv.CHANGELOG_HEADING_RE.findall(before_text)
+    entries = rv.changelog_versions(before_text)
     assert entries, "copied changelog must declare at least one entry"
     version = _next_stable_tag(entries)
     assert version not in entries
@@ -490,8 +490,8 @@ def test_rollover_stamp_plan_and_live_guard(tmp_path, tag):
     fields = rv.plan(manifest, changelog, [], "a" * 40)
     assert fields["tag"] == tag
     assert _live_version_guard(manifest, changelog.read_text()) == "dev"
-    assert _next_dev_tag(rv.CHANGELOG_HEADING_RE.findall(changelog.read_text()))
-    assert _next_stable_tag(rv.CHANGELOG_HEADING_RE.findall(changelog.read_text()))
+    assert _next_dev_tag(rv.changelog_versions(changelog.read_text()))
+    assert _next_stable_tag(rv.changelog_versions(changelog.read_text()))
 
 
 def test_auto_plan_can_start_from_stable_metadata(tmp_path):
@@ -507,3 +507,41 @@ def test_invalid_calendar_month_rejected(tag):
         rv.normalize(tag)
     with pytest.raises(ValueError):
         rv.resolve(tag[1:8], [])
+
+
+@pytest.mark.parametrize("bad", [
+    "2027.01.0.dev2", "2026.12.003.dev4", "2027.1.00",
+    "2027.13.00", "v2027.01.00", "2027.1.0.dev02",
+])
+def test_release_gates_reject_malformed_newest_heading(tmp_path, bad):
+    manifest, changelog = _fixture(tmp_path, "2026.12.0.dev3")
+    changelog.write_text(f"## [{bad}] - 2027-01-01\n## [2026.12.0.dev3]\n")
+    with pytest.raises(ValueError, match="invalid changelog release heading"):
+        rv.plan(manifest, changelog, [], "a" * 40)
+    with pytest.raises(ValueError, match="invalid changelog release heading"):
+        rv.automatic_tag(manifest, changelog, {}, "a" * 40, "2027-01-01")
+    before = manifest.read_text()
+    with pytest.raises(ValueError, match="invalid changelog release heading"):
+        rv.stamp("v2027.01.00-dev.1", manifest, changelog)
+    assert manifest.read_text() == before
+
+
+def test_nonrelease_headings_are_ignored_and_preserved(tmp_path):
+    manifest, changelog = _fixture(tmp_path)
+    changelog.write_text("# Changes\n## [Unreleased]\nNotes\n## Overview\n"
+                         "## [2026.12.00] - 2026-12-28\n")
+    assert rv.changelog_versions(changelog.read_text()) == ["2026.12.00"]
+    assert rv.require_stable(manifest, changelog) == "2026.12.00"
+    rv.stamp("v2027.01.00-dev.1", manifest, changelog)
+    assert changelog.read_text().index("## [Unreleased]") < changelog.read_text().index("## [2027.1.0.dev1]")
+    assert rv.changelog_versions(changelog.read_text()) == ["2027.1.0.dev1", "2026.12.00"]
+
+
+def test_stable_channel_gate_rejects_dev_metadata(tmp_path):
+    manifest, changelog = _fixture(tmp_path)
+    assert _run("check-stable", "--manifest", str(manifest), "--changelog", str(changelog)).returncode == 0
+    rv.stamp("v2026.12.00-dev.1", manifest, changelog)
+    assert rv.plan(manifest, changelog, [], "a" * 40)["channel"] == "dev"
+    result = _run("check-stable", "--manifest", str(manifest), "--changelog", str(changelog))
+    assert result.returncode == 2
+    assert "stable channel requires" in result.stderr

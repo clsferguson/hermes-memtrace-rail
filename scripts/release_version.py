@@ -63,7 +63,25 @@ DEV_PATTERN = rf"\d{{4}}\.{NORMALIZED_MONTH}\.(?:0|[1-9]\d?)\.dev(?:0|[1-9]\d*)"
 DEV_TAG_RE = re.compile(rf"^v(?P<year>\d{{4}})\.(?P<month>{PADDED_MONTH})\.(?P<nn>\d{{2}})-dev\.(?P<n>\d+)$")
 DEV_VERSION_RE = re.compile(rf"^{DEV_PATTERN}$")
 CALVER_RE = re.compile(rf"^{STABLE_PATTERN}$")
-CHANGELOG_HEADING_RE = re.compile(rf"^## \[({STABLE_PATTERN}|{DEV_PATTERN})\]", re.MULTILINE)
+# Recognize bracketed level-two headings independently of version validity.
+# A version-like label must be canonical; ordinary headings (e.g. Unreleased)
+# are not releases and are ignored. Never skip an invalid release to find an
+# older, valid one.
+CHANGELOG_HEADING_RE = re.compile(r"^##[ \t]+\[([^\]\r\n]*)(\]|$)", re.MULTILINE)
+VERSION_LIKE_RE = re.compile(r"^[ \t]*[vV]?\d+(?:\.|[ \t]*$)")
+
+
+def changelog_versions(text: str) -> list[str]:
+    """Return chronological release headings, rejecting malformed versions."""
+    entries = []
+    for match in CHANGELOG_HEADING_RE.finditer(text):
+        label, close = match.groups()
+        if not VERSION_LIKE_RE.match(label):
+            continue
+        if not close or not (CALVER_RE.fullmatch(label) or DEV_VERSION_RE.fullmatch(label)):
+            raise ValueError(f"invalid changelog release heading: {label!r}")
+        entries.append(label)
+    return entries
 
 
 def normalize(value: str) -> str:
@@ -185,14 +203,15 @@ def stamp(version: str, manifest: Path, changelog: Path, *, date: str | None = N
     if len(version_lines) != 1:
         raise ValueError(f"manifest has no single version line: {manifest!s}")
     new_text = re.sub(r"(?m)^version:\s*\S+\s*$", f"version: {normalized}", text, count=1)
-    manifest.write_text(new_text)
-
     changelog_text = changelog.read_text()
-    if re.search(re.escape(f"## [{normalized}]"), changelog_text):
+    entries = changelog_versions(changelog_text)
+    manifest.write_text(new_text)
+    if normalized in entries:
         return  # idempotent: heading already present
     day = date or _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%d")
     heading = f"## [{normalized}] - {day}\n\n"
-    match = re.search(r"(?m)^## \[", changelog_text)
+    match = next((m for m in CHANGELOG_HEADING_RE.finditer(changelog_text)
+                  if m.group(1) in entries), None)
     if match is None:
         changelog_text = changelog_text.rstrip("\n") + "\n\n" + heading
     else:
@@ -207,9 +226,17 @@ def _synchronized_version(manifest: Path, changelog: Path) -> str:
     version = _read_manifest_version(manifest)
     if not (CALVER_RE.fullmatch(version) or DEV_VERSION_RE.fullmatch(version)):
         raise ValueError(f"invalid release metadata: {version!r}")
-    entries = CHANGELOG_HEADING_RE.findall(changelog.read_text())
+    entries = changelog_versions(changelog.read_text())
     if not entries or entries[0] != version:
         raise ValueError(f"version drift: manifest {version!r}, newest changelog entry {entries[0] if entries else None!r}")
+    return version
+
+
+def require_stable(manifest: Path, changelog: Path) -> str:
+    """Validate stable-only metadata for the default-branch CI gate."""
+    version = _synchronized_version(manifest, changelog)
+    if not CALVER_RE.fullmatch(version):
+        raise ValueError(f"stable channel requires padded CalVer metadata, got {version!r}")
     return version
 
 
@@ -346,6 +373,10 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--tags-file", default=None,
                         help="file with existing tags, one per line (default: stdin)")
 
+    p_stable = sub.add_parser("check-stable", help="validate stable-channel metadata")
+    p_stable.add_argument("--manifest", default="plugin.yaml")
+    p_stable.add_argument("--changelog", default="CHANGELOG.md")
+
     p_auto = sub.add_parser("auto-plan", help="choose a dev tag using remote tag targets")
     p_auto.add_argument("--refs-file", required=True)
     p_auto.add_argument("--date", required=True)
@@ -357,6 +388,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.mode is None or args.mode == "classify":
             return _main_classify()
+        if args.mode == "check-stable":
+            print(require_stable(Path(args.manifest), Path(args.changelog)))
+            return 0
         if args.mode == "auto-plan":
             print(automatic_tag(
                 Path("plugin.yaml"), Path("CHANGELOG.md"),

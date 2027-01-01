@@ -116,6 +116,8 @@ def test_stable_ci_unchanged_main_only():
     assert on["push"]["branches"] == ["main"]
     assert "pull_request" not in on
     assert "dev" not in str(on)
+    assert any(step.get("run") == "python scripts/release_version.py check-stable"
+               for step in ci["jobs"]["test"]["steps"])
 
 
 def test_actionlint_passes():
