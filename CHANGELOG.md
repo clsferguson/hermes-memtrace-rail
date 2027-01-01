@@ -11,6 +11,8 @@ below must always equal it; `tests/test_versioning.py` enforces that, the
 CalVer shape, and monotonic ordering under the same PEP 440 comparator the
 installed Hermes runtime uses for plugin update checks.
 
+## [2027.1.1.dev1] - 2027-01-01
+
 ## [2027.01.00] - 2027-01-01
 
 First published stable CalVer release, integrating the reviewed development

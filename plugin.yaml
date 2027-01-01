@@ -1,7 +1,7 @@
 name: memtrace-rail
 label: Memtrace Rail
 kind: standalone
-version: 2027.01.00
+version: 2027.1.1.dev1
 author: clsferguson
 homepage: https://github.com/clsferguson/hermes-memtrace-rail
 description: >
