@@ -4,7 +4,13 @@
 
 Bring [Memtrace Rail](https://www.memtrace.io/docs/cli/rail) to [Hermes Agent](https://hermesagent.com/docs).
 
-Memtrace gives coding agents a way to find source code using an indexed knowledge graph. Hermes can already use Memtrace through its MCP tools and skills, but automatic Rail integration is not wired up by Memtrace itself. This community plugin fills that gap.
+Memtrace gives coding agents a way to find source code using an indexed knowledge graph. Hermes can already use Memtrace through its MCP tools and skills.
+
+## Why this exists
+
+Hermes already provides a [`pre_tool_call` hook](https://hermesagent.com/docs/user-guide/features/hooks), but [Memtrace does not yet automatically register a Rail adapter for Hermes](https://www.memtrace.io/docs/cli/rail). This plugin connects the two using their existing interfaces, without requiring a patch to Hermes itself.
+
+The goal is to bridge that gap, not maintain a second implementation of Rail. Once Memtrace offers an official Hermes integration with equivalent discovery routing, result delivery and fallback behavior, this plugin can be retired.
 
 ## How it works
 
